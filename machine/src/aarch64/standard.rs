@@ -775,6 +775,33 @@ impl MachineOps for StdMachine {
                 log::info!("Gunyah: switching main LEND RAM from mem-share to private 2 MiB THP/mTHP anon mapping");
                 vm_config.machine_config.mem_config.mem_share = false;
             }
+            // With Linux 6.12 mTHP (64K..1M) + 2M THP on 12 GiB hosts, Gunyah EL2's per-VM
+            // stage-2 pool hits GUNYAH_ERROR_NOMEM (10) at ~3.80 GiB RSS. Cap guest RAM at
+            // 3584 MiB (3.5 GiB -> ~3.3 GiB usable in Windows) to stay safely under that wall.
+            const GUNYAH_LOW_HOST_CAP: u64 = 3584 * 1024 * 1024;
+            const HOST_RAM_THRESHOLD_KB: u64 = 14 * 1024 * 1024;
+            let host_mem_kb = std::fs::read_to_string("/proc/meminfo")
+                .ok()
+                .and_then(|s| {
+                    s.lines()
+                        .find(|l| l.starts_with("MemTotal:"))
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .and_then(|v| v.parse::<u64>().ok())
+                })
+                .unwrap_or(u64::MAX);
+            if host_mem_kb < HOST_RAM_THRESHOLD_KB
+                && vm_config.machine_config.mem_config.mem_size > GUNYAH_LOW_HOST_CAP
+            {
+                log::info!(
+                    "Gunyah: capping guest RAM from {} MiB to {} MiB on {} MiB host (mTHP EL2 ceiling)",
+                    vm_config.machine_config.mem_config.mem_size >> 20,
+                    GUNYAH_LOW_HOST_CAP >> 20,
+                    host_mem_kb >> 10
+                );
+                vm_config.machine_config.mem_config.mem_size = GUNYAH_LOW_HOST_CAP;
+                vm_config.machine_config.mem_config.max_size = GUNYAH_LOW_HOST_CAP;
+                vm_config.machine_config.mem_config.current_size = GUNYAH_LOW_HOST_CAP;
+            }
             locked_vm.base.vm_config.lock().unwrap().machine_config.mem_config =
                 vm_config.machine_config.mem_config.clone();
         }
