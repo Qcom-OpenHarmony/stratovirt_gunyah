@@ -1081,6 +1081,8 @@ pub struct BalloonConfig {
     membuf_percent: u32,
     #[arg(long, default_value = "10")]
     monitor_interval: u32,
+    #[arg(long)]
+    max_inflate: Option<String>,
 }
 
 impl ConfigCheck for BalloonConfig {

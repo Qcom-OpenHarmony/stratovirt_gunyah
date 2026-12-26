@@ -446,20 +446,22 @@ pub fn create_args_parser<'a>() -> ArgParser<'a> {
             .takes_value(true),
         )
         .arg(
-            Arg::with_name("display")
-            .long("display")
-            .value_name("[none]")
-            .hidden(true)
-            .can_no_value(true)
-            .takes_value(true),
-        )
-        .arg(
             Arg::with_name("usb")
             .long("usb")
             .hidden(true)
             .can_no_value(true)
             .takes_value(true),
         );
+
+    #[cfg(not(any(feature = "gtk", feature = "ohui_srv")))]
+    let parser = parser.arg(
+        Arg::with_name("display")
+            .long("display")
+            .value_name("[none]")
+            .hidden(true)
+            .can_no_value(true)
+            .takes_value(true),
+    );
 
     #[cfg(feature = "trace")]
     let parser = parser.arg(
@@ -514,13 +516,13 @@ pub fn create_args_parser<'a>() -> ArgParser<'a> {
             .takes_values(true),
     );
 
-    #[cfg(feature = "gtk")]
+    #[cfg(any(feature = "gtk", feature = "ohui_srv"))]
     let parser = parser.arg(
         Arg::with_name("display")
             .multiple(false)
             .long("display")
-            .value_name("gtk")
-            .help("set display for virtual machine: currently only supports gtk")
+            .value_name("gtk|ohui")
+            .help("set display for virtual machine (gtk or ohui)")
             .takes_value(true),
     );
 
@@ -534,15 +536,47 @@ pub fn create_args_parser<'a>() -> ArgParser<'a> {
             .takes_value(true),
     );
 
-    #[cfg(feature = "windows_emu_pid")]
-    let parser = parser.arg(
-        Arg::with_name("windows_emu_pid")
-            .multiple(false)
-            .long("windows_emu_pid")
-            .value_name("pid")
-            .help("watch on the external emulator pid")
-            .takes_value(true),
-    );
+    let parser = parser
+        .arg(
+            Arg::with_name("windows_emu_pid")
+                .multiple(false)
+                .long("windows_emu_pid")
+                .value_name("pid")
+                .help("watch on the external emulator pid")
+                .takes_value(true),
+        )
+        .arg(
+            Arg::with_name("appid")
+                .multiple(false)
+                .long("appid")
+                .value_name("[vm_app_id]")
+                .help("use app id to distinguish which app the vm belongs to")
+                .takes_value(true),
+        )
+        .arg(
+            Arg::with_name("mem-swap")
+                .multiple(false)
+                .long("mem-swap")
+                .help("swap virtual machine ram memory when front-back ground switching")
+                .takes_value(false)
+                .required(false),
+        )
+        .arg(
+            Arg::with_name("viofsd")
+                .multiple(true)
+                .long("viofsd")
+                .value_name("<parameters>")
+                .help("enables folders sharing between guest and host")
+                .takes_values(true),
+        )
+        .arg(
+            Arg::with_name("ipp-proxy")
+                .multiple(false)
+                .long("ipp-proxy")
+                .value_name("<parameters>")
+                .help("use ipp proxy for printer sharing")
+                .takes_value(true),
+        );
 
     parser
 }

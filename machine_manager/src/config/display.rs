@@ -14,7 +14,7 @@
 use std::sync::Arc;
 
 use anyhow::Result;
-#[cfg(all(target_env = "ohos", feature = "ohui_srv"))]
+#[cfg(feature = "ohui_srv")]
 use anyhow::{bail, Context};
 use clap::{ArgAction, Parser};
 use serde::{Deserialize, Serialize};
@@ -38,7 +38,7 @@ pub struct UiContext {
     pub resume_req: Option<Arc<EventFd>>,
 }
 
-#[cfg(all(target_env = "ohos", feature = "ohui_srv"))]
+#[cfg(feature = "ohui_srv")]
 fn get_dir_path(p: &str) -> Result<String> {
     if cfg!(debug_assertions) {
         return Ok(p.to_string());
@@ -75,20 +75,20 @@ pub struct DisplayConfig {
     #[arg(long, default_value = "off", action = ArgAction::Append, value_parser = parse_bool)]
     pub full_screen: bool,
     /// Create the OHUI thread.
-    #[cfg(all(target_env = "ohos", feature = "ohui_srv"))]
+    #[cfg(feature = "ohui_srv")]
     #[arg(long)]
     pub iothread: Option<String>,
     /// Confirm socket path. Default socket path is "/tmp".
-    #[cfg(all(target_env = "ohos", feature = "ohui_srv"))]
+    #[cfg(feature = "ohui_srv")]
     #[arg(long, alias = "socks-path", default_value = "/tmp/", value_parser = get_dir_path)]
     pub sock_path: String,
     /// Define the directory path for OHUI framebuffer and cursor.
-    #[cfg(all(target_env = "ohos", feature = "ohui_srv"))]
+    #[cfg(feature = "ohui_srv")]
     #[arg(long, alias = "ui-path", default_value_if("display_type", "ohui", "/dev/shm/hwf/"), default_value = "/tmp/", value_parser = get_dir_path)]
     pub ui_path: String,
 }
 
-#[cfg(all(target_env = "ohos", feature = "ohui_srv"))]
+#[cfg(feature = "ohui_srv")]
 impl DisplayConfig {
     pub fn get_sock_path(&self) -> String {
         self.sock_path.clone()

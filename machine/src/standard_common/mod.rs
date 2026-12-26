@@ -80,7 +80,7 @@ use machine_manager::machine::{
     DeviceInterface, MachineAddressInterface, MachineExternalInterface, MachineInterface,
     MachineLifecycle, MachineTestInterface, MigrateInterface, VmState, VM_LIFECYCLE_RETRY_INTERVAL,
 };
-#[cfg(all(target_env = "ohos", feature = "ohui_srv"))]
+#[cfg(feature = "ohui_srv")]
 use machine_manager::qmp::qmp_schema::OhuiStatus;
 use machine_manager::qmp::qmp_schema::{
     BlockDevAddArgument, NetDevReplaceArgument, NetLinkSetArgument, UpdateRegionArgument,
@@ -89,7 +89,7 @@ use machine_manager::qmp::{qmp_channel::QmpChannel, qmp_response::Response, qmp_
 #[cfg(feature = "gtk")]
 use ui::gtk::qmp_query_display_image;
 use ui::input::{input_button, input_move_abs, input_point_sync, key_event, Axis};
-#[cfg(all(target_env = "ohos", feature = "ohui_srv"))]
+#[cfg(feature = "ohui_srv")]
 use ui::ohui_srv::OhUiServer;
 #[cfg(feature = "vnc")]
 use ui::vnc::qmp_query_vnc;
@@ -133,7 +133,7 @@ pub struct StdMachine {
     #[cfg(target_arch = "aarch64")]
     pub(crate) dtb_vec: Vec<u8>,
     /// OHUI server
-    #[cfg(all(target_arch = "aarch64", target_env = "ohos", feature = "ohui_srv"))]
+    #[cfg(all(target_arch = "aarch64", feature = "ohui_srv"))]
     pub(crate) ohui_server: Option<Arc<OhUiServer>>,
 }
 
@@ -1924,7 +1924,7 @@ impl DeviceInterface for StdMachine {
         }
     }
 
-    #[cfg(all(target_env = "ohos", feature = "ohui_srv"))]
+    #[cfg(feature = "ohui_srv")]
     fn query_ohui_status(&self) -> Response {
         if let Some(server) = &self.ohui_server {
             Response::create_response(serde_json::to_value(server.get_status()).unwrap(), None)
@@ -2519,6 +2519,7 @@ fn parse_blockdev(args: &BlockDevAddArgument) -> Result<DriveConfig> {
         format: DiskFormat::Raw,
         l2_cache_size: None,
         refcount_cache_size: None,
+        endsync: None,
     };
     if args.cache.is_some() && !args.cache.as_ref().unwrap().direct.unwrap_or(true) {
         config.direct = false;

@@ -28,18 +28,21 @@ fn ohos_env_configure() {
 
 fn main() {
     let target_env_ohos = matches!(std::env::var("CARGO_CFG_TARGET_ENV"), Ok(ret) if ret == "ohos");
+    let target_env_musl = matches!(std::env::var("CARGO_CFG_TARGET_ENV"), Ok(ret) if ret == "musl");
 
     if target_env_ohos {
         println!("cargo:rerun-if-env-changed=OHOS_SDK");
         ohos_env_configure();
-    } else if cfg!(any(
-        feature = "demo_device",
-        feature = "gtk",
-        feature = "ramfb",
-        feature = "virtio_gpu",
-        feature = "vnc",
-        feature = "vhostuser_gpu",
-    )) {
+    } else if !target_env_musl
+        && cfg!(any(
+            feature = "demo_device",
+            feature = "gtk",
+            feature = "ramfb",
+            feature = "virtio_gpu",
+            feature = "vnc",
+            feature = "vhostuser_gpu",
+        ))
+    {
         println!("cargo:rustc-link-arg=-lpixman-1");
     }
 }

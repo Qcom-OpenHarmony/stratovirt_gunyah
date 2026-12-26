@@ -56,6 +56,7 @@ fn generate_serial_device_node(fdt: &mut FdtBuilder, res: &SysRes) -> Result<()>
         "clocks",
         &[device_tree::CLK_PHANDLE, device_tree::CLK_PHANDLE],
     )?;
+    fdt.set_property_u32("clock-frequency", 24_000_000)?;
     fdt.set_property_array_u64("reg", &[res.region_base, res.region_size])?;
     fdt.set_property_array_u32(
         "interrupts",
@@ -98,7 +99,11 @@ fn generate_rtc_device_node(fdt: &mut FdtBuilder, res: &SysRes) -> Result<()> {
 ///
 /// * `dev_info` - Device resource info of Virtio-Mmio device.
 /// * `fdt` - Flatted device-tree blob where node will be filled into.
-fn generate_virtio_devices_node(fdt: &mut FdtBuilder, res: &SysRes) -> Result<()> {
+fn generate_virtio_devices_node(
+    fdt: &mut FdtBuilder,
+    res: &SysRes,
+    is_gunyah: bool,
+) -> Result<()> {
     let node = format!("virtio_mmio@{:x}", res.region_base);
     let virtio_node_dep = fdt.begin_node(&node)?;
     fdt.set_property_string("compatible", "virtio,mmio")?;
@@ -112,6 +117,9 @@ fn generate_virtio_devices_node(fdt: &mut FdtBuilder, res: &SysRes) -> Result<()
             device_tree::IRQ_TYPE_EDGE_RISING,
         ],
     )?;
+    if is_gunyah {
+        fdt.set_property_u32("memory-region", device_tree::SWIOTLB_PHANDLE)?;
+    }
     fdt.end_node(virtio_node_dep)
 }
 
@@ -200,43 +208,46 @@ trait CompileFDTHelper {
 impl CompileFDTHelper for MachineBase {
     fn generate_cpu_nodes(&self, fdt: &mut FdtBuilder) -> Result<()> {
         let node = "cpus";
+        let is_gunyah = self.is_gunyah();
 
         let cpus_node_dep = fdt.begin_node(node)?;
-        fdt.set_property_u32("#address-cells", 0x02)?;
+        fdt.set_property_u32("#address-cells", if is_gunyah { 0x01 } else { 0x02 })?;
         fdt.set_property_u32("#size-cells", 0x0)?;
 
-        // Generate CPU topology
-        let cpu_map_node_dep = fdt.begin_node("cpu-map")?;
-        for socket in 0..self.cpu_topo.sockets {
-            let sock_name = format!("cluster{}", socket);
-            let sock_node_dep = fdt.begin_node(&sock_name)?;
-            for cluster in 0..self.cpu_topo.clusters {
-                let clster = format!("cluster{}", cluster);
-                let cluster_node_dep = fdt.begin_node(&clster)?;
+        // Generate CPU topology (omit cpu-map on Gunyah so RM FDT parser sees clean cpu@N children)
+        if !is_gunyah {
+            let cpu_map_node_dep = fdt.begin_node("cpu-map")?;
+            for socket in 0..self.cpu_topo.sockets {
+                let sock_name = format!("cluster{}", socket);
+                let sock_node_dep = fdt.begin_node(&sock_name)?;
+                for cluster in 0..self.cpu_topo.clusters {
+                    let clster = format!("cluster{}", cluster);
+                    let cluster_node_dep = fdt.begin_node(&clster)?;
 
-                for core in 0..self.cpu_topo.cores {
-                    let core_name = format!("core{}", core);
-                    let core_node_dep = fdt.begin_node(&core_name)?;
+                    for core in 0..self.cpu_topo.cores {
+                        let core_name = format!("core{}", core);
+                        let core_node_dep = fdt.begin_node(&core_name)?;
 
-                    for thread in 0..self.cpu_topo.threads {
-                        let thread_name = format!("thread{}", thread);
-                        let thread_node_dep = fdt.begin_node(&thread_name)?;
-                        let vcpuid = self.cpu_topo.threads * self.cpu_topo.cores * cluster
-                            + self.cpu_topo.threads * core
-                            + thread;
-                        fdt.set_property_u32(
-                            "cpu",
-                            u32::from(vcpuid) + device_tree::CPU_PHANDLE_START,
-                        )?;
-                        fdt.end_node(thread_node_dep)?;
+                        for thread in 0..self.cpu_topo.threads {
+                            let thread_name = format!("thread{}", thread);
+                            let thread_node_dep = fdt.begin_node(&thread_name)?;
+                            let vcpuid = self.cpu_topo.threads * self.cpu_topo.cores * cluster
+                                + self.cpu_topo.threads * core
+                                + thread;
+                            fdt.set_property_u32(
+                                "cpu",
+                                u32::from(vcpuid) + device_tree::CPU_PHANDLE_START,
+                            )?;
+                            fdt.end_node(thread_node_dep)?;
+                        }
+                        fdt.end_node(core_node_dep)?;
                     }
-                    fdt.end_node(core_node_dep)?;
+                    fdt.end_node(cluster_node_dep)?;
                 }
-                fdt.end_node(cluster_node_dep)?;
+                fdt.end_node(sock_node_dep)?;
             }
-            fdt.end_node(sock_node_dep)?;
+            fdt.end_node(cpu_map_node_dep)?;
         }
-        fdt.end_node(cpu_map_node_dep)?;
 
         for cpu_index in 0..self.cpu_topo.nrcpus {
             let mpidr = self.cpus[cpu_index as usize].arch().lock().unwrap().mpidr();
@@ -248,12 +259,19 @@ impl CompileFDTHelper for MachineBase {
                 u32::from(cpu_index) + device_tree::CPU_PHANDLE_START,
             )?;
             fdt.set_property_string("device_type", "cpu")?;
-            fdt.set_property_string("compatible", "arm,arm-v8")?;
-            if self.cpu_topo.max_cpus > 1 {
+            fdt.set_property_string(
+                "compatible",
+                if is_gunyah { "arm,armv8" } else { "arm,arm-v8" },
+            )?;
+            if self.cpu_topo.max_cpus > 1 || is_gunyah {
                 fdt.set_property_string("enable-method", "psci")?;
             }
-            fdt.set_property_u64("reg", mpidr & 0x007F_FFFF)?;
-            fdt.set_property_u32("phandle", device_tree::FIRST_VCPU_PHANDLE)?;
+            if is_gunyah {
+                fdt.set_property_u32("reg", (mpidr & 0x007F_FFFF) as u32)?;
+            } else {
+                fdt.set_property_u64("reg", mpidr & 0x007F_FFFF)?;
+                fdt.set_property_u32("phandle", device_tree::FIRST_VCPU_PHANDLE)?;
+            }
 
             if let Some(numa_nodes) = &self.numa_nodes {
                 for numa_index in 0..numa_nodes.len() {
@@ -269,13 +287,14 @@ impl CompileFDTHelper for MachineBase {
 
         fdt.end_node(cpus_node_dep)?;
 
-        if self.cpus[0]
-            .arch()
-            .lock()
-            .unwrap()
-            .get_features()
-            .pmu
-            .is_on()
+        if !is_gunyah
+            && self.cpus[0]
+                .arch()
+                .lock()
+                .unwrap()
+                .get_features()
+                .pmu
+                .is_on()
         {
             generate_pmu_node(fdt)?;
         }
@@ -284,12 +303,19 @@ impl CompileFDTHelper for MachineBase {
     }
 
     fn generate_devices_node(&self, fdt: &mut FdtBuilder) -> Result<()> {
+        let is_gunyah = self.is_gunyah();
         // timer
         let mut cells: Vec<u32> = Vec::new();
+        let timer_flags = if is_gunyah {
+            let mask = (((1u32 << self.cpu_topo.nrcpus.min(8)) - 1) << 8) & 0xff00;
+            mask | 0x8 // IRQ_TYPE_LEVEL_LOW | cpu_mask (matches crosvm/Gunyah)
+        } else {
+            device_tree::IRQ_TYPE_LEVEL_HIGH
+        };
         for &irq in [13, 14, 11, 10].iter() {
             cells.push(device_tree::GIC_FDT_IRQ_TYPE_PPI);
             cells.push(irq);
-            cells.push(device_tree::IRQ_TYPE_LEVEL_HIGH);
+            cells.push(timer_flags);
         }
         let node = "timer";
         let timer_node_dep = fdt.begin_node(node)?;
@@ -311,10 +337,15 @@ impl CompileFDTHelper for MachineBase {
         // psci
         let node = "psci";
         let psci_node_dep = fdt.begin_node(node)?;
-        fdt.set_property_string("compatible", "arm,psci-0.2")?;
+        if self.is_gunyah() {
+            fdt.set_property_string("compatible", "arm,psci-1.0\0arm,psci-0.2")?;
+        } else {
+            fdt.set_property_string("compatible", "arm,psci-0.2")?;
+        }
         fdt.set_property_string("method", "hvc")?;
         fdt.end_node(psci_node_dep)?;
 
+        let is_gunyah = self.is_gunyah();
         let devices = self.sysbus.lock().unwrap().child_devices();
         for dev in devices.values() {
             SYS_BUS_DEVICE!(dev, locked_dev, sysbusdev);
@@ -326,13 +357,15 @@ impl CompileFDTHelper for MachineBase {
                     generate_rtc_device_node(fdt, &sysbusdev.sysbusdev_base().res)?
                 }
                 SysBusDevType::VirtioMmio => {
-                    generate_virtio_devices_node(fdt, &sysbusdev.sysbusdev_base().res)?
+                    generate_virtio_devices_node(fdt, &sysbusdev.sysbusdev_base().res, is_gunyah)?
                 }
                 SysBusDevType::FwCfg => {
                     generate_fwcfg_device_node(fdt, &sysbusdev.sysbusdev_base().res)?;
                 }
                 SysBusDevType::Flash => {
-                    generate_flash_device_node(fdt, &sysbusdev.sysbusdev_base().res)?;
+                    if !is_gunyah {
+                        generate_flash_device_node(fdt, &sysbusdev.sysbusdev_base().res)?;
+                    }
                 }
                 #[cfg(feature = "tpm")]
                 SysBusDevType::Tpm(TpmInterfaceType::Tis) => {
@@ -374,6 +407,30 @@ impl CompileFDTHelper for MachineBase {
 
         fdt.set_property_array_u32("distance-matrix", matrix.as_ref())?;
         fdt.end_node(distance_node_dep)
+    }
+}
+
+impl MachineBase {
+    pub(crate) fn register_gunyah_sysbus_doorbells(&self) -> Result<()> {
+        if !self.is_gunyah() {
+            return Ok(());
+        }
+        let hv = self.hypervisor.lock().unwrap();
+        let devices = self.sysbus.lock().unwrap().child_devices();
+        for dev in devices.values() {
+            SYS_BUS_DEVICE!(dev, locked_dev, sysbusdev);
+            let base = sysbusdev.sysbusdev_base();
+            let irq = base.res.irq;
+            if irq < 0 {
+                continue;
+            }
+            let is_level = match base.dev_type {
+                SysBusDevType::PL011 | SysBusDevType::VirtioMmio => false,
+                _ => true,
+            };
+            hv.ensure_irq_doorbell(irq as u32, is_level)?;
+        }
+        Ok(())
     }
 }
 

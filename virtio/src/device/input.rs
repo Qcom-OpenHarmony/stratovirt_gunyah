@@ -38,7 +38,13 @@ use machine_manager::{
     event_loop::{register_event_helper, unregister_event_helper},
     notifier::vm_paused,
 };
-use ui::input::MultitouchType;
+use ui::input::{
+    register_keyboard, register_pointer, unregister_keyboard, unregister_pointer, Axis,
+    InputEvent as UiInputEvent, InputType as UiInputType, KeyboardOpts, MultitouchType,
+    PointerOpts, ABS_MAX, INPUT_BUTTON_WHEEL_DOWN, INPUT_BUTTON_WHEEL_LEFT,
+    INPUT_BUTTON_WHEEL_RIGHT, INPUT_BUTTON_WHEEL_UP, INPUT_POINT_BACK, INPUT_POINT_FORWARD,
+    INPUT_POINT_LEFT, INPUT_POINT_MIDDLE, INPUT_POINT_RIGHT,
+};
 use util::byte_code::ByteCode;
 use util::evdev::*;
 use util::loop_context::{
@@ -690,6 +696,315 @@ impl VirtioDevice for Input {
     }
 
     fn reset(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Map StratoVirt AT Set-1 / QKeyCode keycode to Linux `KEY_*` evdev code.
+fn qkeycode_to_linux_key(keycode: u16) -> u16 {
+    if keycode < 0x80 {
+        return keycode;
+    }
+    match keycode {
+        0x9c => 96,  // KEY_KPENTER
+        0x9d => 97,  // KEY_RIGHTCTRL
+        0xb5 => 98,  // KEY_KPSLASH
+        0xb7 => 99,  // KEY_SYSRQ
+        0xb8 => 100, // KEY_RIGHTALT
+        0xc7 => 102, // KEY_HOME
+        0xc8 => 103, // KEY_UP
+        0xc9 => 104, // KEY_PAGEUP
+        0xcb => 105, // KEY_LEFT
+        0xcd => 106, // KEY_RIGHT
+        0xcf => 107, // KEY_END
+        0xd0 => 108, // KEY_DOWN
+        0xd1 => 109, // KEY_PAGEDOWN
+        0xd2 => 110, // KEY_INSERT
+        0xd3 => 111, // KEY_DELETE
+        0xdb => 125, // KEY_LEFTMETA
+        0xdc => 126, // KEY_RIGHTMETA
+        0xdd => 127, // KEY_COMPOSE
+        _ => keycode & 0x7f,
+    }
+}
+
+impl KeyboardOpts for InputIoHandler {
+    fn do_key_event(&mut self, keycode: u16, down: bool) -> Result<()> {
+        let _io_ref = self.io_inflight.inc_ref();
+        let linux_key = qkeycode_to_linux_key(keycode);
+        let key_evt = InputEvent::new(EV_KEY as u16, linux_key, i32::from(down));
+        let syn_evt = InputEvent::new(EV_SYN, SYN_REPORT, 0);
+        let _ = self.send_event(&key_evt);
+        let _ = self.send_event(&syn_evt);
+        Ok(())
+    }
+}
+
+impl PointerOpts for InputIoHandler {
+    fn update_point_state(&mut self, input_event: UiInputEvent) -> Result<()> {
+        let _io_ref = self.io_inflight.inc_ref();
+        match input_event.input_type {
+            UiInputType::MoveEvent => {
+                let code = match input_event.move_event.axis {
+                    Axis::X => ABS_X as u16,
+                    Axis::Y => ABS_Y as u16,
+                };
+                let evt = InputEvent::new(EV_ABS as u16, code, input_event.move_event.data as i32);
+                let _ = self.send_event(&evt);
+            }
+            UiInputType::ButtonEvent => {
+                let btn = input_event.button_event.button;
+                let down = input_event.button_event.down;
+                if btn & INPUT_POINT_LEFT != 0 {
+                    let _ = self.send_event(&InputEvent::new(
+                        EV_KEY as u16,
+                        BTN_LEFT,
+                        i32::from(down),
+                    ));
+                }
+                if btn & INPUT_POINT_RIGHT != 0 {
+                    let _ = self.send_event(&InputEvent::new(
+                        EV_KEY as u16,
+                        BTN_RIGHT,
+                        i32::from(down),
+                    ));
+                }
+                if btn & INPUT_POINT_MIDDLE != 0 {
+                    let _ = self.send_event(&InputEvent::new(
+                        EV_KEY as u16,
+                        BTN_MIDDLE,
+                        i32::from(down),
+                    ));
+                }
+                if btn & INPUT_POINT_BACK != 0 {
+                    let _ = self.send_event(&InputEvent::new(
+                        EV_KEY as u16,
+                        BTN_SIDE,
+                        i32::from(down),
+                    ));
+                }
+                if btn & INPUT_POINT_FORWARD != 0 {
+                    let _ = self.send_event(&InputEvent::new(
+                        EV_KEY as u16,
+                        BTN_EXTRA,
+                        i32::from(down),
+                    ));
+                }
+                if down {
+                    if btn & INPUT_BUTTON_WHEEL_UP != 0 {
+                        let _ = self.send_event(&InputEvent::new(EV_REL as u16, REL_WHEEL as u16, 1));
+                    }
+                    if btn & INPUT_BUTTON_WHEEL_DOWN != 0 {
+                        let _ = self.send_event(&InputEvent::new(EV_REL as u16, REL_WHEEL as u16, -1));
+                    }
+                    if btn & INPUT_BUTTON_WHEEL_LEFT != 0 {
+                        let _ = self.send_event(&InputEvent::new(EV_REL as u16, REL_HWHEEL as u16, -1));
+                    }
+                    if btn & INPUT_BUTTON_WHEEL_RIGHT != 0 {
+                        let _ = self.send_event(&InputEvent::new(EV_REL as u16, REL_HWHEEL as u16, 1));
+                    }
+                }
+            }
+            UiInputType::KeyEvent => {}
+        }
+        Ok(())
+    }
+
+    fn sync(&mut self) -> Result<()> {
+        let _io_ref = self.io_inflight.inc_ref();
+        let _ = self.send_event(&InputEvent::new(EV_SYN, SYN_REPORT, 0));
+        Ok(())
+    }
+}
+
+/// Pure-software VirtIO keyboard device backed by StratoVirt's UI input layer (OHUI/VNC).
+pub struct VirtioKeyboard {
+    id: String,
+    device: Input,
+}
+
+impl VirtioKeyboard {
+    pub fn new(id: String) -> Self {
+        let mut evdev_cfg = EvdevConfig::new_with_id(EvdevId {
+            bustype: BUS_VIRTUAL,
+            vendor: 0x0627,
+            product: 0x0001,
+            version: 0x0001,
+        });
+        evdev_cfg.name = b"StratoVirt Virtio Keyboard".to_vec();
+        evdev_cfg.serial = id.as_bytes().to_vec();
+        let mut key_bits = EvdevBuf::new();
+        for k in 1..=248 {
+            key_bits.set_bit(k);
+        }
+        evdev_cfg.event_supported = EvdevBufHelper::new().push(EV_KEY, key_bits).to_raw();
+        Self {
+            id,
+            device: Input::new_with_cfg(evdev_cfg),
+        }
+    }
+}
+
+impl VirtioDevice for VirtioKeyboard {
+    fn virtio_base(&self) -> &VirtioBase {
+        self.device.virtio_base()
+    }
+
+    fn virtio_base_mut(&mut self) -> &mut VirtioBase {
+        self.device.virtio_base_mut()
+    }
+
+    fn init_config_features(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    fn realize(&mut self) -> Result<()> {
+        self.device.realize()
+    }
+
+    fn read_config(&self, offset: u64, data: &mut [u8]) -> Result<()> {
+        self.device.read_config(offset, data)
+    }
+
+    fn write_config(&mut self, offset: u64, data: &[u8]) -> Result<()> {
+        self.device.write_config(offset, data)
+    }
+
+    fn activate(
+        &mut self,
+        mem_space: Arc<AddressSpace>,
+        interrupt_cb: Arc<VirtioInterrupt>,
+        queue_evts: Vec<Arc<EventFd>>,
+    ) -> Result<()> {
+        let handler = Arc::new(Mutex::new(self.device.create_io_handler(
+            mem_space,
+            interrupt_cb,
+            queue_evts,
+            None,
+        )?));
+        register_keyboard(&self.id, handler.clone());
+        register_event_helper(
+            EventNotifierHelper::internal_notifiers(handler),
+            None,
+            &mut self.device.deactivate_evts,
+        )
+        .with_context(|| "Failed to register virtio keyboard handler")?;
+        self.virtio_base_mut().broken.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn deactivate(&mut self) -> Result<()> {
+        unregister_event_helper(None, &mut self.device.deactivate_evts)?;
+        unregister_keyboard(&self.id);
+        Ok(())
+    }
+
+    fn reset(&mut self) -> Result<()> {
+        unregister_keyboard(&self.id);
+        Ok(())
+    }
+}
+
+/// Pure-software VirtIO absolute pointer (tablet) device backed by StratoVirt's UI input layer.
+pub struct VirtioTablet {
+    id: String,
+    device: Input,
+}
+
+impl VirtioTablet {
+    pub fn new(id: String) -> Self {
+        let mut evdev_cfg = EvdevConfig::new_with_id(EvdevId {
+            bustype: BUS_VIRTUAL,
+            vendor: 0x0627,
+            product: 0x0002,
+            version: 0x0001,
+        });
+        evdev_cfg.name = b"StratoVirt Virtio Tablet".to_vec();
+        evdev_cfg.serial = id.as_bytes().to_vec();
+        let key_bits = *EvdevBuf::new()
+            .set_bit(BTN_LEFT as usize)
+            .set_bit(BTN_RIGHT as usize)
+            .set_bit(BTN_MIDDLE as usize)
+            .set_bit(BTN_SIDE as usize)
+            .set_bit(BTN_EXTRA as usize);
+        let abs_bits = *EvdevBuf::new()
+            .set_bit(ABS_X as usize)
+            .set_bit(ABS_Y as usize);
+        let rel_bits = *EvdevBuf::new()
+            .set_bit(REL_WHEEL as usize)
+            .set_bit(REL_HWHEEL as usize);
+        evdev_cfg.event_supported = EvdevBufHelper::new()
+            .push(EV_KEY, key_bits)
+            .push(EV_ABS, abs_bits)
+            .push(EV_REL, rel_bits)
+            .to_raw();
+        evdev_cfg.abs_info = AbsinfoHelper::new()
+            .push(ABS_X, InputAbsInfo::new(0, ABS_MAX as u32, 0))
+            .push(ABS_Y, InputAbsInfo::new(0, ABS_MAX as u32, 0))
+            .to_raw();
+        Self {
+            id,
+            device: Input::new_with_cfg(evdev_cfg),
+        }
+    }
+}
+
+impl VirtioDevice for VirtioTablet {
+    fn virtio_base(&self) -> &VirtioBase {
+        self.device.virtio_base()
+    }
+
+    fn virtio_base_mut(&mut self) -> &mut VirtioBase {
+        self.device.virtio_base_mut()
+    }
+
+    fn init_config_features(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    fn realize(&mut self) -> Result<()> {
+        self.device.realize()
+    }
+
+    fn read_config(&self, offset: u64, data: &mut [u8]) -> Result<()> {
+        self.device.read_config(offset, data)
+    }
+
+    fn write_config(&mut self, offset: u64, data: &[u8]) -> Result<()> {
+        self.device.write_config(offset, data)
+    }
+
+    fn activate(
+        &mut self,
+        mem_space: Arc<AddressSpace>,
+        interrupt_cb: Arc<VirtioInterrupt>,
+        queue_evts: Vec<Arc<EventFd>>,
+    ) -> Result<()> {
+        let handler = Arc::new(Mutex::new(self.device.create_io_handler(
+            mem_space,
+            interrupt_cb,
+            queue_evts,
+            None,
+        )?));
+        register_pointer(&self.id, handler.clone());
+        register_event_helper(
+            EventNotifierHelper::internal_notifiers(handler),
+            None,
+            &mut self.device.deactivate_evts,
+        )
+        .with_context(|| "Failed to register virtio tablet handler")?;
+        self.virtio_base_mut().broken.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn deactivate(&mut self) -> Result<()> {
+        unregister_event_helper(None, &mut self.device.deactivate_evts)?;
+        unregister_pointer(&self.id);
+        Ok(())
+    }
+
+    fn reset(&mut self) -> Result<()> {
+        unregister_pointer(&self.id);
         Ok(())
     }
 }

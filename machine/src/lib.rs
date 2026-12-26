@@ -43,7 +43,7 @@ use log::{error, info, warn};
 use vmm_sys_util::epoll::EventSet;
 use vmm_sys_util::eventfd::EventFd;
 
-#[cfg(all(target_env = "ohos", feature = "ohui_srv"))]
+#[cfg(feature = "ohui_srv")]
 use address_space::FileBackend;
 use address_space::{
     create_backend_mem, create_default_mem, register_ram_list, AddressAttr, AddressSpace,
@@ -106,6 +106,8 @@ use devices::{
     ScsiBus::get_scsi_key,
     ScsiDisk::{ScsiDevConfig, ScsiDevice},
 };
+#[cfg(target_arch = "aarch64")]
+use hypervisor::gunyah::{is_gunyah_available, is_real_kvm_available, GunyahHypervisor};
 use hypervisor::{kvm::KvmHypervisor, test::TestHypervisor, HypervisorOps};
 use machine_manager::check_arg_exist;
 #[cfg(any(
@@ -179,7 +181,7 @@ use virtio::VhostKern;
 use virtio::VhostUser;
 #[cfg(feature = "vhostuser_fs")]
 use virtio::VhostUser::FsState;
-#[cfg(all(target_env = "ohos", feature = "ohui_srv"))]
+#[cfg(feature = "ohui_srv")]
 use virtio::VirtioDeviceQuirk;
 #[cfg(any(
     feature = "vhost_vsock",
@@ -273,8 +275,24 @@ impl MachineBase {
             vm_config.machine_config.nr_threads,
             vm_config.machine_config.max_cpus,
         );
+        let mut resolved_vm_config = vm_config.clone();
+        #[cfg(target_arch = "aarch64")]
+        if resolved_vm_config.machine_config.hypervisor == HypervisorType::Kvm
+            && !is_real_kvm_available()
+            && is_gunyah_available()
+        {
+            info!("KVM unavailable and /dev/gunyah detected; switching hypervisor to Gunyah");
+            resolved_vm_config.machine_config.hypervisor = HypervisorType::Gunyah;
+        }
+
         let machine_ram = Arc::new(Region::init_container_region(u64::MAX, "MachineRam"));
-        let ioeventfd_enabled = vm_config.machine_config.hypervisor == HypervisorType::Kvm;
+        #[cfg(target_arch = "aarch64")]
+        let ioeventfd_enabled = matches!(
+            resolved_vm_config.machine_config.hypervisor,
+            HypervisorType::Kvm | HypervisorType::Gunyah
+        );
+        #[cfg(not(target_arch = "aarch64"))]
+        let ioeventfd_enabled = resolved_vm_config.machine_config.hypervisor == HypervisorType::Kvm;
         let sys_mem = AddressSpace::new(
             Region::init_container_region(u64::MAX, "SysMem"),
             "sys_mem",
@@ -301,11 +319,18 @@ impl MachineBase {
 
         let hypervisor: Arc<Mutex<dyn HypervisorOps>>;
         let migration_hypervisor: Arc<Mutex<dyn MigrateOps>>;
-        match vm_config.machine_config.hypervisor {
+        match resolved_vm_config.machine_config.hypervisor {
             HypervisorType::Kvm => {
                 let kvm_hypervisor = Arc::new(Mutex::new(KvmHypervisor::new()?));
                 hypervisor = kvm_hypervisor.clone();
                 migration_hypervisor = kvm_hypervisor;
+            }
+            #[cfg(target_arch = "aarch64")]
+            HypervisorType::Gunyah => {
+                virtio::set_force_access_platform(true);
+                let gh_hypervisor = Arc::new(Mutex::new(GunyahHypervisor::new()?));
+                hypervisor = gh_hypervisor.clone();
+                migration_hypervisor = gh_hypervisor;
             }
             HypervisorType::Test => {
                 let test_hypervisor = Arc::new(Mutex::new(TestHypervisor::new()?));
@@ -324,8 +349,8 @@ impl MachineBase {
             sys_io,
             sysbus: Arc::new(Mutex::new(sysbus)),
             vm_state: Arc::new(Mutex::new(VmState::Created)),
-            boot_source: Arc::new(Mutex::new(vm_config.clone().boot_source)),
-            vm_config: Arc::new(Mutex::new(vm_config.clone())),
+            boot_source: Arc::new(Mutex::new(resolved_vm_config.clone().boot_source)),
+            vm_config: Arc::new(Mutex::new(resolved_vm_config)),
             numa_nodes: None,
             drive_files: Arc::new(Mutex::new(vm_config.init_drive_files()?)),
             fwcfg_dev: None,
@@ -335,6 +360,199 @@ impl MachineBase {
             net_devs: HashMap::new(),
             mmds_store: Arc::new(Mutex::new(MmdsStore::new_default())),
         })
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) fn is_gunyah(&self) -> bool {
+        self.hypervisor.lock().unwrap().get_hypervisor_type() == HypervisorType::Gunyah
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) fn gunyah_swiotlb_range(&self, total_mem_size: u64) -> (u64, u64) {
+        use hypervisor::gunyah::{
+            listener::GUNYAH_RAM_BASE, GUNYAH_SIMPLEFB_SIZE, GUNYAH_SWIOTLB_SIZE,
+        };
+        let full_shared = GUNYAH_SIMPLEFB_SIZE + GUNYAH_SWIOTLB_SIZE;
+        let shared_size = if total_mem_size >= full_shared * 2 {
+            full_shared
+        } else if total_mem_size >= GUNYAH_SWIOTLB_SIZE * 2 {
+            GUNYAH_SWIOTLB_SIZE
+        } else {
+            // Keep at least half of RAM private for small test VMs.
+            (total_mem_size / 4) & !0x1f_ffff
+        };
+        let shared_base = GUNYAH_RAM_BASE + total_mem_size - shared_size;
+        (shared_base, shared_size)
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) fn gunyah_simplefb_range(&self, total_mem_size: u64) -> Option<(u64, u64)> {
+        use hypervisor::gunyah::{GUNYAH_SIMPLEFB_SIZE, GUNYAH_SWIOTLB_SIZE};
+        let (shared_base, shared_size) = self.gunyah_swiotlb_range(total_mem_size);
+        if shared_size > GUNYAH_SWIOTLB_SIZE {
+            Some((shared_base, GUNYAH_SIMPLEFB_SIZE))
+        } else {
+            None
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) fn init_gunyah_simplefb(&self, auto_press_install: bool) -> Result<()> {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::time::Duration;
+        use hypervisor::gunyah::{
+            listener::GUNYAH_RAM_BASE, GUNYAH_SIMPLEFB_HEIGHT, GUNYAH_SIMPLEFB_WIDTH,
+        };
+        use machine_manager::event_loop::EventLoop;
+        use ui::console::{
+            console_init, display_graphic_update, display_replace_surface,
+            display_set_major_screen, ConsoleType, DisplayConsole, DisplaySurface,
+            HardWareOperations,
+        };
+        use ui::input::{key_event, KEYCODE_RET};
+        use util::pixman::{pixman_format_code_t, pixman_image_create_bits};
+
+        struct GunyahSimpleFbOps;
+        impl HardWareOperations for GunyahSimpleFbOps {
+            fn hw_update(&self, con: Arc<Mutex<DisplayConsole>>) {
+                let locked_con = con.lock().unwrap();
+                let width = locked_con.width;
+                let height = locked_con.height;
+                drop(locked_con);
+                display_graphic_update(&Some(Arc::downgrade(&con)), 0, 0, width, height)
+                    .unwrap_or_else(|e| {
+                        error!("GunyahSimpleFb: display_graphic_update failed: {:?}", e)
+                    });
+            }
+        }
+
+        let total_mem = self
+            .sys_mem
+            .memory_end_address()
+            .raw_value()
+            .saturating_sub(GUNYAH_RAM_BASE);
+        let Some((fb_base, fb_size)) = self.gunyah_simplefb_range(total_mem) else {
+            warn!("GunyahSimpleFb: guest RAM too small to carve linear framebuffer");
+            return Ok(());
+        };
+        let width = GUNYAH_SIMPLEFB_WIDTH;
+        let height = GUNYAH_SIMPLEFB_HEIGHT;
+        let stride = width * 4;
+        let (fb_hva, hva_len) = self
+            .sys_mem
+            .addr_cache_init(GuestAddress(fb_base), AddressAttr::Ram)
+            .with_context(|| {
+                format!(
+                    "GunyahSimpleFb: failed to resolve host VA for GPA 0x{:x}",
+                    fb_base
+                )
+            })?;
+        if hva_len < u64::from(stride) * u64::from(height) {
+            bail!(
+                "GunyahSimpleFb: insufficient FB memory (have 0x{:x}, need 0x{:x})",
+                hva_len,
+                u64::from(stride) * u64::from(height)
+            );
+        }
+
+        let format = pixman_format_code_t::PIXMAN_x8r8g8b8;
+        // SAFETY: fb_hva points to valid contiguous shared RAM of length >= stride * height.
+        let image = unsafe {
+            pixman_image_create_bits(
+                format,
+                width as i32,
+                height as i32,
+                fb_hva as *mut u32,
+                stride as i32,
+            )
+        };
+        if image.is_null() {
+            bail!("GunyahSimpleFb: pixman_image_create_bits returned null");
+        }
+        let ds = DisplaySurface { format, image };
+        let con = console_init(
+            "gunyah-simplefb".to_string(),
+            ConsoleType::Graphic,
+            Arc::new(GunyahSimpleFbOps),
+        );
+        display_replace_surface(&con, Some(ds))
+            .with_context(|| "GunyahSimpleFb: display_replace_surface failed")?;
+        display_set_major_screen("gunyah-simplefb")
+            .with_context(|| "GunyahSimpleFb: display_set_major_screen failed")?;
+        info!(
+            "GunyahSimpleFb: linear UEFI GOP framebuffer active at GPA 0x{:x} (size=0x{:x}, {}x{}x32, auto_press={})",
+            fb_base, fb_size, width, height, auto_press_install
+        );
+        if auto_press_install {
+            // Auto-press Enter during early UEFI boot so official Windows ISO's
+            // "Press any key to boot from CD or DVD......" proceeds automatically.
+            fn schedule_boot_enter(fb_hva: u64, remaining: Arc<AtomicU32>) {
+                let left = remaining.load(Ordering::Acquire);
+                if left == 0 {
+                    return;
+                }
+                // SAFETY: fb_hva points to valid contiguous shared framebuffer RAM.
+                let px0 = unsafe { *(fb_hva as *const u32) };
+                if (px0 & 0x00FF_FFFF) != 0 {
+                    remaining.store(0, Ordering::Release);
+                    return;
+                }
+                remaining.store(left - 1, Ordering::Release);
+                if let Some(ctx) = EventLoop::get_ctx(None) {
+                    ctx.timer_add(
+                        Box::new(move || {
+                            let _ = key_event(KEYCODE_RET, true);
+                        }),
+                        Duration::from_millis(50),
+                    );
+                    ctx.timer_add(
+                        Box::new(move || {
+                            let _ = key_event(KEYCODE_RET, false);
+                        }),
+                        Duration::from_millis(120),
+                    );
+                    ctx.timer_add(
+                        Box::new(move || {
+                            schedule_boot_enter(fb_hva, remaining.clone());
+                        }),
+                        Duration::from_millis(500),
+                    );
+                }
+            }
+            schedule_boot_enter(fb_hva, Arc::new(AtomicU32::new(24)));
+        }
+        Ok(())
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) fn init_gunyah_swiotlb(
+        &self,
+        sys_mem: &Arc<AddressSpace>,
+        swiotlb_base: u64,
+        swiotlb_size: u64,
+    ) -> Result<()> {
+        if swiotlb_size == 0 {
+            return Ok(());
+        }
+        let host_mmap = Arc::new(HostMemMapping::new(
+            GuestAddress(swiotlb_base),
+            None,
+            swiotlb_size,
+            None,
+            false,
+            true,
+            false,
+        )?);
+        let swiotlb_region = Region::init_ram_region(host_mmap, "gunyah_swiotlb");
+        sys_mem
+            .root()
+            .add_subregion(swiotlb_region, swiotlb_base)
+            .with_context(|| "Failed to register Gunyah SWIOTLB shared DMA pool")?;
+        info!(
+            "Gunyah SWIOTLB shared DMA pool registered at 0x{:x} (size=0x{:x})",
+            swiotlb_base, swiotlb_size
+        );
+        Ok(())
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -1332,6 +1550,10 @@ pub trait MachineOps: MachineLifecycle {
     /// * `cfg_args` - Device configuration args.
     #[cfg(feature = "virtio_mem")]
     fn add_virtio_mem(&mut self, vm_config: &mut VmConfig, cfg_args: &str) -> Result<()> {
+        if std::path::Path::new("/dev/gunyah").exists() {
+            info!("Gunyah: skipping unsupported virtio-mem device ({})", cfg_args);
+            return Ok(());
+        }
         let option = MemoryConfig::try_parse_from(str_slip_to_clap(cfg_args, true, false))?;
         let memoption = vm_config
             .object
@@ -2521,10 +2743,10 @@ pub trait MachineOps: MachineLifecycle {
         Ok(())
     }
 
-    #[cfg(all(target_env = "ohos", feature = "ohui_srv"))]
+    #[cfg(feature = "ohui_srv")]
     fn update_ohui_srv(&mut self, _passthru: bool) {}
 
-    #[cfg(all(target_env = "ohos", feature = "ohui_srv"))]
+    #[cfg(feature = "ohui_srv")]
     fn get_ohui_fb(&self) -> Option<FileBackend> {
         None
     }
@@ -2539,7 +2761,7 @@ pub trait MachineOps: MachineLifecycle {
             self.get_sys_mem().clone(),
         )));
 
-        #[cfg(all(target_env = "ohos", feature = "ohui_srv"))]
+        #[cfg(feature = "ohui_srv")]
         if device.lock().unwrap().device_quirk() == Some(VirtioDeviceQuirk::VirtioGpuEnableBar0)
             && self.get_ohui_fb().is_some()
         {
@@ -3054,8 +3276,107 @@ pub trait MachineOps: MachineLifecycle {
                 .with_context(|| MachineError::AddDevErr("pflash".to_string()))?;
         }
 
+        #[cfg(target_arch = "aarch64")]
+        let mut gunyah_scsi_target: u8 = 0;
+
         for dev in &cloned_vm_config.devices {
             let cfg_args = dev.1.as_str();
+            #[cfg(target_arch = "aarch64")]
+            if self.machine_base().is_gunyah() {
+                match dev.0.as_str() {
+                    "svga-pci" => {
+                        info!(
+                            "Gunyah/OHOS compat: backing '{}' with linear SimpleFb GOP console",
+                            cfg_args
+                        );
+                        let has_cdrom = cloned_vm_config
+                            .drives
+                            .values()
+                            .any(|d| d.media == "cdrom");
+                        self.machine_base().init_gunyah_simplefb(has_cdrom)?;
+                        continue;
+                    }
+                    #[cfg(feature = "virtio_scsi")]
+                    "nec-usb-xhci" => {
+                        let scsi_cfg =
+                            "virtio-scsi-pci,id=gunyah_scsi0,bus=pcie.0,addr=0x3.0x0,num-queues=1";
+                        info!(
+                            "Gunyah/OHOS compat: translating '{}' -> '{}'",
+                            cfg_args, scsi_cfg
+                        );
+                        vm_config
+                            .devices
+                            .push(("virtio-scsi-pci".to_string(), scsi_cfg.to_string()));
+                        self.add_virtio_pci_scsi(vm_config, scsi_cfg, false)?;
+                        continue;
+                    }
+                    #[cfg(feature = "virtio_scsi")]
+                    "usb-storage" => {
+                        let drive_id = get_value_of_parameter("drive", cfg_args).unwrap_or_default();
+                        let dev_id = get_value_of_parameter("id", cfg_args)
+                            .unwrap_or_else(|_| drive_id.clone());
+                        let is_cdrom = vm_config
+                            .drives
+                            .get(&drive_id)
+                            .map(|d| d.media == "cdrom")
+                            .unwrap_or(true);
+                        let scsi_type = if is_cdrom { "scsi-cd" } else { "scsi-hd" };
+                        let scsi_dev_cfg = format!(
+                            "{},bus=gunyah_scsi0.0,scsi-id={},lun=0,drive={},id={}",
+                            scsi_type, gunyah_scsi_target, drive_id, dev_id
+                        );
+                        gunyah_scsi_target = gunyah_scsi_target.saturating_add(1);
+                        info!(
+                            "Gunyah/OHOS compat: translating '{}' -> '{}'",
+                            cfg_args, scsi_dev_cfg
+                        );
+                        self.add_scsi_device(vm_config, &scsi_dev_cfg)?;
+                        continue;
+                    }
+                    #[cfg(feature = "virtio_input")]
+                    "usb-kbd" => {
+                        let dev_id = get_value_of_parameter("id", cfg_args)
+                            .unwrap_or_else(|_| "kbd".to_string());
+                        let bdf = PciBdf::new("pcie.0".to_string(), (0x4, 0));
+                        let kbd = Arc::new(Mutex::new(virtio::VirtioKeyboard::new(dev_id.clone())));
+                        info!(
+                            "Gunyah/OHOS compat: translating '{}' -> virtio-input keyboard at pcie.0 addr=0x4.0",
+                            cfg_args
+                        );
+                        self.add_virtio_pci_device(&dev_id, &bdf, kbd, false, false)?;
+                        continue;
+                    }
+                    #[cfg(feature = "virtio_input")]
+                    "usb-tablet" => {
+                        let dev_id = get_value_of_parameter("id", cfg_args)
+                            .unwrap_or_else(|_| "tablet".to_string());
+                        let bdf = PciBdf::new("pcie.0".to_string(), (0x5, 0));
+                        let tablet = Arc::new(Mutex::new(virtio::VirtioTablet::new(dev_id.clone())));
+                        info!(
+                            "Gunyah/OHOS compat: translating '{}' -> virtio-input tablet at pcie.0 addr=0x5.0",
+                            cfg_args
+                        );
+                        self.add_virtio_pci_device(&dev_id, &bdf, tablet, false, false)?;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            if matches!(
+                dev.0.as_str(),
+                "svga-pci"
+                    | "logdevice"
+                    | "ohos-vhost-vsock-pci"
+                    | "ohos-vhost-vsock-device"
+                    | "ivshmem-scream"
+                    | "virtio-sound-pci"
+                    | "virtio-sound-device"
+                    | "vhost-user-fs-pci"
+                    | "vhost-user-fs-device"
+            ) {
+                self.add_ohos_compat_stub(cfg_args)?;
+                continue;
+            }
             // Check whether the device id exists to ensure device uniqueness.
             // Some devices (e.g. virtio-serial-device) have an optional id with an
             // empty default; fall back to "" so that microVM (no PCI bus) skips
@@ -3121,10 +3442,30 @@ pub trait MachineOps: MachineLifecycle {
                 #[cfg(feature = "scream")]
                 ("ivshmem-scream", add_ivshmem_scream, vm_config, cfg_args, token_id),
                 #[cfg(feature = "pvpanic")]
-                ("pvpanic", add_pvpanic, cfg_args)
+                ("pvpanic", add_pvpanic, cfg_args),
+                #[cfg(target_arch = "aarch64")]
+                (
+                    "svga-pci"
+                    | "logdevice"
+                    | "ohos-vhost-vsock-pci"
+                    | "ohos-vhost-vsock-device"
+                    | "ivshmem-scream"
+                    | "virtio-sound-pci"
+                    | "virtio-sound-device",
+                    add_ohos_compat_stub,
+                    cfg_args
+                )
             );
         }
 
+        Ok(())
+    }
+
+    fn add_ohos_compat_stub(&mut self, cfg_args: &str) -> Result<()> {
+        warn!(
+            "Gunyah/OHOS compat: ignoring unsupported optional device '{}'",
+            cfg_args
+        );
         Ok(())
     }
 

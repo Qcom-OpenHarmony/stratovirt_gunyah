@@ -340,7 +340,7 @@ fn open_by_path(path: &str) -> Result<File> {
 }
 
 fn create_tun_tap(ifr_name: [u8; IF_NAMESIZE], ifr_flags: u16) -> Result<File> {
-    let file = open_by_path(TUNTAP_PATH)?;
+    let file = open_by_path(TUNTAP_PATH).or_else(|_| open_by_path("/dev/tun"))?;
     let mut if_req = new_ifreq(&ifr_name);
     if_req.ifr_ifru.ifru_flags = ifr_flags as i16;
 

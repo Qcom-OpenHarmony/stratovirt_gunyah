@@ -13,6 +13,8 @@
 //! This crate offers interfaces for different kinds of hypervisors, such as KVM.
 
 pub mod error;
+#[cfg(target_arch = "aarch64")]
+pub mod gunyah;
 pub mod kvm;
 pub mod test;
 
@@ -31,6 +33,8 @@ use devices::IrqManager;
 #[cfg(target_arch = "aarch64")]
 use devices::{ICGICConfig, InterruptController};
 use machine_manager::machine::HypervisorType;
+#[cfg(target_arch = "aarch64")]
+use util::device_tree::FdtBuilder;
 
 pub trait HypervisorOps: Send + Sync + Any {
     fn get_hypervisor_type(&self) -> HypervisorType {
@@ -59,4 +63,25 @@ pub trait HypervisorOps: Send + Sync + Any {
 
     #[cfg(feature = "vfio_device")]
     fn create_vfio_device(&self) -> Option<DeviceFd>;
+
+    #[cfg(target_arch = "aarch64")]
+    fn ensure_irq_doorbell(&self, _spi: u32, _is_level: bool) -> Result<()> {
+        Ok(())
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn append_fdt_nodes(
+        &self,
+        _fdt: &mut FdtBuilder,
+        _mem_base: u64,
+        _mem_size: u64,
+        _swiotlb: Option<(u64, u64)>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn prepare_vm_start(&self, _boot_pc: u64, _fdt_addr: u64, _fdt_size: u64) -> Result<()> {
+        Ok(())
+    }
 }

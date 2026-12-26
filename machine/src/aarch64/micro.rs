@@ -20,6 +20,7 @@ use address_space::{AddressAttr, AddressSpace, AliasRegionState, GuestAddress, R
 use cpu::CPUTopology;
 use devices::legacy::{PL011, PL031};
 use devices::{Device, ICGICConfig, ICGICv2Config, ICGICv3Config, GIC_IRQ_MAX};
+use hypervisor::gunyah::{listener::GUNYAH_RAM_BASE, GUNYAH_MAX_VM_SIZE};
 use hypervisor::kvm::aarch64::*;
 use machine_manager::config::{MachineMemConfig, Param, SerialConfig, VmConfig};
 use migration::{MigrationManager, MigrationStatus};
@@ -64,36 +65,47 @@ impl MachineOps for LightMachine {
         mem_config: &MachineMemConfig,
     ) -> Result<()> {
         let vm_ram = self.get_vm_ram();
-        let layout_size = MEM_LAYOUT[LayoutEntryType::Mem as usize].1;
-        let ram = Region::init_alias_region(
-            vm_ram.clone(),
-            0,
-            std::cmp::min(layout_size, mem_config.mem_size),
-            "pc_ram",
-        );
-        sys_mem
-            .root()
-            .add_subregion(ram, MEM_LAYOUT[LayoutEntryType::Mem as usize].0)?;
+        let (mem_base, layout_size) = if self.base.is_gunyah() {
+            (GUNYAH_RAM_BASE, GUNYAH_MAX_VM_SIZE)
+        } else {
+            MEM_LAYOUT[LayoutEntryType::Mem as usize]
+        };
+        let total_size = std::cmp::min(layout_size, mem_config.mem_size);
+        if self.base.is_gunyah() {
+            let (swiotlb_base, swiotlb_size) = self.base.gunyah_swiotlb_range(total_size);
+            let main_size = total_size - swiotlb_size;
+            let ram = Region::init_alias_region(vm_ram.clone(), 0, main_size, "pc_ram");
+            sys_mem.root().add_subregion(ram, mem_base)?;
+            self.base
+                .init_gunyah_swiotlb(sys_mem, swiotlb_base, swiotlb_size)?;
+        } else {
+            let ram = Region::init_alias_region(vm_ram.clone(), 0, total_size, "pc_ram");
+            sys_mem.root().add_subregion(ram, mem_base)?;
+        }
         Ok(())
     }
 
     fn expected_alias_region_states(&self, mem_config: &MachineMemConfig) -> Vec<AliasRegionState> {
+        let (mem_base, layout_size) = if self.base.is_gunyah() {
+            (GUNYAH_RAM_BASE, GUNYAH_MAX_VM_SIZE)
+        } else {
+            MEM_LAYOUT[LayoutEntryType::Mem as usize]
+        };
         vec![AliasRegionState {
             name: "pc_ram".to_string(),
             alias_offset: 0,
-            offset: MEM_LAYOUT[LayoutEntryType::Mem as usize].0,
-            size: std::cmp::min(
-                MEM_LAYOUT[LayoutEntryType::Mem as usize].1,
-                mem_config.mem_size,
-            ),
+            offset: mem_base,
+            size: std::cmp::min(layout_size, mem_config.mem_size),
         }]
     }
 
     fn get_plug_addr_base(&self, mem_config: &MachineMemConfig) -> u64 {
-        MEM_LAYOUT[LayoutEntryType::Mem as usize]
-            .0
-            .checked_add(mem_config.mem_size)
-            .unwrap()
+        let mem_base = if self.base.is_gunyah() {
+            GUNYAH_RAM_BASE
+        } else {
+            MEM_LAYOUT[LayoutEntryType::Mem as usize].0
+        };
+        mem_base.checked_add(mem_config.mem_size).unwrap()
     }
 
     fn init_interrupt_controller(&mut self, vcpu_count: u64) -> Result<()> {
@@ -179,8 +191,12 @@ impl MachineOps for LightMachine {
             vm_config.machine_config.nr_cpus,
         )?;
 
-        let boot_config =
-            Some(locked_vm.load_boot_source(None, MEM_LAYOUT[LayoutEntryType::Mem as usize].0)?);
+        let mem_base = if locked_vm.base.is_gunyah() {
+            GUNYAH_RAM_BASE
+        } else {
+            MEM_LAYOUT[LayoutEntryType::Mem as usize].0
+        };
+        let boot_config = Some(locked_vm.load_boot_source(None, mem_base)?);
         let cpu_config = locked_vm.load_cpu_features(vm_config)?;
 
         let hypervisor = locked_vm.base.hypervisor.clone();
@@ -211,6 +227,7 @@ impl MachineOps for LightMachine {
         trace::replaceable_info(&locked_vm.replaceable_info);
 
         if let Some(boot_cfg) = boot_config {
+            locked_vm.base.register_gunyah_sysbus_doorbells()?;
             let mut fdt_helper = FdtBuilder::new();
             locked_vm
                 .generate_fdt_node(&mut fdt_helper)
@@ -227,6 +244,13 @@ impl MachineOps for LightMachine {
                         AddressAttr::Ram,
                     )
                     .with_context(|| MachineError::WrtFdtErr(boot_cfg.fdt_addr, fdt_vec.len()))?;
+                locked_vm
+                    .base
+                    .hypervisor
+                    .lock()
+                    .unwrap()
+                    .prepare_vm_start(boot_cfg.boot_pc, boot_cfg.fdt_addr, fdt_vec.len() as u64)
+                    .with_context(|| "Failed to start Gunyah VM")?;
             }
         }
         register_shutdown_event(locked_vm.shutdown_req.clone(), vm.clone())
@@ -263,11 +287,27 @@ impl MachineOps for LightMachine {
 }
 
 pub(crate) fn arch_ioctl_allow_list(bpf_rule: BpfRule) -> BpfRule {
+    use hypervisor::gunyah::sys::{
+        GH_VM_ANDROID_LEND_USER_MEM, GH_VM_SET_USER_MEM_REGION, GUNYAH_CREATE_VM,
+        GUNYAH_VCPU_MMAP_SIZE, GUNYAH_VCPU_RUN, GUNYAH_VM_ADD_FUNCTION,
+        GUNYAH_VM_REMOVE_FUNCTION, GUNYAH_VM_SET_BOOT_CONTEXT, GUNYAH_VM_SET_DTB_CONFIG,
+        GUNYAH_VM_START,
+    };
     bpf_rule
         .add_constraint(SeccompCmpOpt::Eq, 1, KVM_GET_ONE_REG() as u32)
         .add_constraint(SeccompCmpOpt::Eq, 1, KVM_GET_DEVICE_ATTR() as u32)
         .add_constraint(SeccompCmpOpt::Eq, 1, KVM_GET_REG_LIST() as u32)
         .add_constraint(SeccompCmpOpt::Eq, 1, KVM_SET_ONE_REG() as u32)
+        .add_constraint(SeccompCmpOpt::Eq, 1, GUNYAH_CREATE_VM() as u32)
+        .add_constraint(SeccompCmpOpt::Eq, 1, GH_VM_SET_USER_MEM_REGION() as u32)
+        .add_constraint(SeccompCmpOpt::Eq, 1, GH_VM_ANDROID_LEND_USER_MEM() as u32)
+        .add_constraint(SeccompCmpOpt::Eq, 1, GUNYAH_VM_SET_DTB_CONFIG() as u32)
+        .add_constraint(SeccompCmpOpt::Eq, 1, GUNYAH_VM_START() as u32)
+        .add_constraint(SeccompCmpOpt::Eq, 1, GUNYAH_VM_ADD_FUNCTION() as u32)
+        .add_constraint(SeccompCmpOpt::Eq, 1, GUNYAH_VM_REMOVE_FUNCTION() as u32)
+        .add_constraint(SeccompCmpOpt::Eq, 1, GUNYAH_VCPU_RUN() as u32)
+        .add_constraint(SeccompCmpOpt::Eq, 1, GUNYAH_VCPU_MMAP_SIZE() as u32)
+        .add_constraint(SeccompCmpOpt::Eq, 1, GUNYAH_VM_SET_BOOT_CONTEXT() as u32)
 }
 
 pub(crate) fn arch_syscall_whitelist() -> Vec<BpfRule> {
@@ -276,6 +316,8 @@ pub(crate) fn arch_syscall_whitelist() -> Vec<BpfRule> {
         BpfRule::new(libc::SYS_newfstatat),
         BpfRule::new(libc::SYS_unlinkat),
         BpfRule::new(libc::SYS_mkdirat),
+        BpfRule::new(libc::SYS_nanosleep),
+        BpfRule::new(libc::SYS_clock_nanosleep),
     ]
 }
 
@@ -290,21 +332,29 @@ trait CompileFDTHelper {
 
 impl CompileFDTHelper for LightMachine {
     fn generate_memory_node(&self, fdt: &mut FdtBuilder) -> Result<()> {
+        let base_addr = if self.base.is_gunyah() {
+            GUNYAH_RAM_BASE
+        } else {
+            MEM_LAYOUT[LayoutEntryType::Mem as usize].0
+        };
         if self.base.numa_nodes.is_none() {
-            let mem_base = MEM_LAYOUT[LayoutEntryType::Mem as usize].0;
-            let mem_size = self.base.sys_mem.memory_end_address().raw_value()
-                - MEM_LAYOUT[LayoutEntryType::Mem as usize].0;
+            let mem_size = self
+                .base
+                .sys_mem
+                .memory_end_address()
+                .raw_value()
+                .saturating_sub(base_addr);
             let node = "memory";
             let memory_node_dep = fdt.begin_node(node)?;
             fdt.set_property_string("device_type", "memory")?;
-            fdt.set_property_array_u64("reg", &[mem_base, mem_size])?;
+            fdt.set_property_array_u64("reg", &[base_addr, mem_size])?;
             fdt.end_node(memory_node_dep)?;
 
             return Ok(());
         }
 
         // Set NUMA node information.
-        let mut mem_base = MEM_LAYOUT[LayoutEntryType::Mem as usize].0;
+        let mut mem_base = base_addr;
         for (id, node) in self.base.numa_nodes.as_ref().unwrap().iter().enumerate() {
             let mem_size = node.1.size;
             let node = format!("memory@{:x}", mem_base);
@@ -349,6 +399,21 @@ impl device_tree::CompileFDT for LightMachine {
         self.base.generate_fdt_node(fdt)?;
         self.generate_memory_node(fdt)?;
         self.generate_chosen_node(fdt)?;
+        if self.base.is_gunyah() {
+            let mem_size = self
+                .base
+                .sys_mem
+                .memory_end_address()
+                .raw_value()
+                .saturating_sub(GUNYAH_RAM_BASE);
+            let swiotlb = self.base.gunyah_swiotlb_range(mem_size);
+            self.base.hypervisor.lock().unwrap().append_fdt_nodes(
+                fdt,
+                GUNYAH_RAM_BASE,
+                mem_size,
+                Some(swiotlb),
+            )?;
+        }
         fdt.end_node(node_dep)
     }
 }

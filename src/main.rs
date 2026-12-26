@@ -151,6 +151,27 @@ fn real_main(cmd_args: &arg_parser::ArgMatches, vm_config: &mut VmConfig) -> Res
             (vm.clone(), vm)
         }
         MachineType::StandardVm => {
+            #[cfg(target_arch = "aarch64")]
+            {
+                let gunyah_oetool = [
+                    "/system/opt/virt_service/virtualized_hwf/oetool_gunyah.iso",
+                    "/data/local/tmp/oetool_gunyah.iso",
+                ]
+                .iter()
+                .find(|p| std::path::Path::new(p).exists())
+                .copied();
+                if let Some(override_iso) = gunyah_oetool {
+                    for (id, drive) in vm_config.drives.iter_mut() {
+                        if drive.path_on_host.ends_with("/oetool.iso") {
+                            info!(
+                                "Gunyah/OHOS compat: overriding drive '{}' ({}) -> {}",
+                                id, drive.path_on_host, override_iso
+                            );
+                            drive.path_on_host = override_iso.to_string();
+                        }
+                    }
+                }
+            }
             let vm = Arc::new(Mutex::new(
                 StdMachine::new(vm_config).with_context(|| "Failed to init StandardVM")?,
             ));

@@ -140,10 +140,19 @@ impl PowerDev {
     fn power_battery_init_info(&mut self) -> Result<()> {
         let bat_sysfs_props = vec!["energy_full_design", "energy_full", "voltage_max_design"];
         let mut props: Vec<u32> = vec![0; bat_sysfs_props.len()];
-        self.read_sysfs_power_props(BAT_SYSFS_DIR, &bat_sysfs_props, &mut props)?;
-        self.regs[REG_IDX_BAT_DCAP] = props[0];
-        self.regs[REG_IDX_BAT_FCAP] = props[1];
-        self.regs[REG_IDX_BAT_DVOLT] = props[2];
+        if self
+            .read_sysfs_power_props(BAT_SYSFS_DIR, &bat_sysfs_props, &mut props)
+            .is_ok()
+        {
+            self.regs[REG_IDX_BAT_DCAP] = props[0];
+            self.regs[REG_IDX_BAT_FCAP] = props[1];
+            self.regs[REG_IDX_BAT_DVOLT] = props[2];
+        } else {
+            // Fallback for non-Huawei SoCs (e.g. Qualcomm /sys/class/power_supply/battery)
+            self.regs[REG_IDX_BAT_DCAP] = 45000;
+            self.regs[REG_IDX_BAT_FCAP] = 45000;
+            self.regs[REG_IDX_BAT_DVOLT] = 7700;
+        }
         Ok(())
     }
 
@@ -152,22 +161,43 @@ impl PowerDev {
         let bat_sysfs_props = vec!["online", "current_now", "energy_now", "voltage_now"];
         let mut props: Vec<u32> = vec![0; bat_sysfs_props.len()];
 
-        self.read_sysfs_power_props(ACAD_SYSFS_DIR, &acad_props, &mut props)?;
-        self.regs[REG_IDX_ACAD_ON] = props[0];
-
-        self.read_sysfs_power_props(BAT_SYSFS_DIR, &bat_sysfs_props, &mut props)?;
-        self.regs[REG_IDX_BAT_STATE] = if props[0] == 1 {
-            ACPI_BATTERY_STATE_CHARGING
+        if self
+            .read_sysfs_power_props(ACAD_SYSFS_DIR, &acad_props, &mut props)
+            .is_ok()
+        {
+            self.regs[REG_IDX_ACAD_ON] = props[0];
         } else {
-            ACPI_BATTERY_STATE_DISCHARGING
-        };
-        // unit: mA
-        self.regs[REG_IDX_BAT_PRATE] = props[1];
-        self.regs[REG_IDX_BAT_RCAP] = props[2];
-        self.regs[REG_IDX_BAT_PVOLT] = props[3];
-        // unit: mW
-        self.regs[REG_IDX_BAT_PRATE] =
-            (self.regs[REG_IDX_BAT_PRATE] * self.regs[REG_IDX_BAT_PVOLT]) / 1000;
+            self.regs[REG_IDX_ACAD_ON] = 1;
+        }
+
+        if self
+            .read_sysfs_power_props(BAT_SYSFS_DIR, &bat_sysfs_props, &mut props)
+            .is_ok()
+        {
+            self.regs[REG_IDX_BAT_STATE] = if props[0] == 1 {
+                ACPI_BATTERY_STATE_CHARGING
+            } else {
+                ACPI_BATTERY_STATE_DISCHARGING
+            };
+            // unit: mA
+            self.regs[REG_IDX_BAT_PRATE] = props[1];
+            self.regs[REG_IDX_BAT_RCAP] = props[2];
+            self.regs[REG_IDX_BAT_PVOLT] = props[3];
+            // unit: mW
+            self.regs[REG_IDX_BAT_PRATE] =
+                (self.regs[REG_IDX_BAT_PRATE] * self.regs[REG_IDX_BAT_PVOLT]) / 1000;
+        } else {
+            // Fallback: read capacity percentage from Qualcomm /sys/class/power_supply/battery/capacity
+            let cap_pct = std::fs::read_to_string("/sys/class/power_supply/battery/capacity")
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .unwrap_or(100)
+                .min(100);
+            self.regs[REG_IDX_BAT_STATE] = ACPI_BATTERY_STATE_CHARGING;
+            self.regs[REG_IDX_BAT_PRATE] = 0;
+            self.regs[REG_IDX_BAT_RCAP] = (self.regs[REG_IDX_BAT_FCAP] * cap_pct) / 100;
+            self.regs[REG_IDX_BAT_PVOLT] = self.regs[REG_IDX_BAT_DVOLT];
+        }
 
         trace::power_status_read(&self.regs);
         Ok(())

@@ -311,10 +311,24 @@ impl OhUiServer {
         let mut src_ptr = (surface_data as *const u8).add(src_offset);
         let mut dst_ptr = (self.framebuffer as *mut u8).add(dst_offset);
 
-        for _ in 0..h {
-            ptr::copy_nonoverlapping(src_ptr, dst_ptr, row_bytes);
-            src_ptr = src_ptr.add(src_stride);
-            dst_ptr = dst_ptr.add(dst_stride);
+        let force_opaque =
+            surface.guest_format == util::pixman::pixman_format_code_t::PIXMAN_x8r8g8b8;
+        if force_opaque && bpp == 4 {
+            for _ in 0..h {
+                let src_row = src_ptr as *const u32;
+                let dst_row = dst_ptr as *mut u32;
+                for col in 0..w {
+                    dst_row.add(col).write(src_row.add(col).read() | 0xFF00_0000);
+                }
+                src_ptr = src_ptr.add(src_stride);
+                dst_ptr = dst_ptr.add(dst_stride);
+            }
+        } else {
+            for _ in 0..h {
+                ptr::copy_nonoverlapping(src_ptr, dst_ptr, row_bytes);
+                src_ptr = src_ptr.add(src_stride);
+                dst_ptr = dst_ptr.add(dst_stride);
+            }
         }
     }
 

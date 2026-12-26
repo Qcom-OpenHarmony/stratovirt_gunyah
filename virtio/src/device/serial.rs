@@ -753,6 +753,22 @@ impl SerialPortHandler {
             }
             // Discard requests when there is no port using this queue. Popping elements without
             // processing means discarding the request.
+            let swiotlb_base = self.mem_space.memory_end_address().0.saturating_sub(0x0a00_0000);
+            let bad_gpa = elem
+                .out_iovec
+                .iter()
+                .find(|iov| iov.addr.0 < swiotlb_base)
+                .map(|iov| iov.addr.0);
+            if let Some(gpa) = bad_gpa {
+                if std::path::Path::new("/dev/gunyah").exists() {
+                    error!(
+                        "Gunyah: skipping non-SHARE virtio-serial port {} TX GPA 0x{:x} (avoid SIGBUS)",
+                        self.nr, gpa
+                    );
+                    queue_lock.vring.add_used(elem.index, 0)?;
+                    continue;
+                }
+            }
             if let Some(port) = self.port.as_ref() {
                 // An element put back because the chardev had no room is popped again:
                 // go on from where its copy stopped.
@@ -887,6 +903,23 @@ impl SerialPortHandler {
                 .pop_avail(&self.mem_space, self.driver_features)?;
             if elem.desc_num == 0 {
                 break;
+            }
+
+            let swiotlb_base = self.mem_space.memory_end_address().0.saturating_sub(0x0a00_0000);
+            let bad_rx_gpa = elem
+                .in_iovec
+                .iter()
+                .find(|iov| iov.addr.0 < swiotlb_base)
+                .map(|iov| iov.addr.0);
+            if let Some(gpa) = bad_rx_gpa {
+                if std::path::Path::new("/dev/gunyah").exists() {
+                    error!(
+                        "Gunyah: skipping non-SHARE virtio-serial port {} RX GPA 0x{:x} (avoid SIGBUS)",
+                        self.nr, gpa
+                    );
+                    queue_lock.vring.add_used(elem.index, 0)?;
+                    break;
+                }
             }
 
             let mut once_count = 0_usize;

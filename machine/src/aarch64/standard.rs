@@ -13,7 +13,7 @@
 pub use crate::error::MachineError;
 
 use std::mem::size_of;
-#[cfg(all(target_env = "ohos", feature = "ohui_srv"))]
+#[cfg(feature = "ohui_srv")]
 use std::sync::RwLock;
 use std::sync::{Arc, Mutex};
 
@@ -37,7 +37,7 @@ use acpi::{
     ARCH_GIC_MAINT_IRQ, ID_MAPPING_ENTRY_SIZE, INTERRUPT_PPIS_COUNT, INTERRUPT_SGIS_COUNT,
     ROOT_COMPLEX_ENTRY_SIZE,
 };
-#[cfg(all(target_env = "ohos", feature = "ohui_srv"))]
+#[cfg(feature = "ohui_srv")]
 use address_space::FileBackend;
 use address_space::{AddressAttr, AddressSpace, AliasRegionState, GuestAddress, Region};
 use cpu::{CPUInterface, CPUTopology, CpuLifecycleState, CPU, PMU_INTR, PPI_BASE};
@@ -59,6 +59,7 @@ use devices::sysbus::{to_sysbusdevops, SysBusDevType};
 use devices::{
     convert_bus_mut, Device, ICGICConfig, ICGICv3Config, GIC_IRQ_MAX, MUT_PCI_BUS, SYS_BUS_DEVICE,
 };
+use hypervisor::gunyah::{listener::GUNYAH_RAM_BASE, GUNYAH_MAX_VM_SIZE};
 use hypervisor::kvm::aarch64::*;
 use hypervisor::kvm::*;
 #[cfg(any(feature = "ramfb", feature = "tpm"))]
@@ -66,7 +67,8 @@ use machine_manager::config::str_slip_to_clap;
 #[cfg(feature = "gtk")]
 use machine_manager::config::UiContext;
 use machine_manager::config::{
-    BootIndexInfo, DriveConfig, MachineMemConfig, NumaNode, Param, SerialConfig, VmConfig,
+    BootIndexInfo, ChardevConfig, ChardevType, DriveConfig, MachineMemConfig, NumaNode, Param,
+    SerialConfig, VmConfig,
 };
 use machine_manager::event;
 use machine_manager::machine::{MachineLifecycle, VmState};
@@ -74,7 +76,7 @@ use machine_manager::qmp::{qmp_channel::QmpChannel, qmp_schema};
 use migration::{MigrationManager, MigrationStatus};
 #[cfg(feature = "gtk")]
 use ui::gtk::gtk_display_init;
-#[cfg(all(target_env = "ohos", feature = "ohui_srv"))]
+#[cfg(feature = "ohui_srv")]
 use ui::ohui_srv::{ohui_init, OhUiServer};
 #[cfg(feature = "vnc")]
 use ui::vnc::vnc_init;
@@ -147,7 +149,55 @@ const PCI_FDT_DEVFN_SHIFT: u32 = 8;
 const PCI_INTX_PIN_MASK: u32 = 0x7;
 const PCI_INTX_MAP_ENTRY_CELLS: usize = 10;
 
+/// Gunyah-safe PCIe ranges strictly inside VMMIO aperture (< 0x3fed_0000 GICRedist).
+/// ECAM base 0x0001_0000 matches crosvm AARCH64_PCI_CFG_BASE and edk2-gunyah's fixed
+/// PcdPciExpressBaseAddress (0x10000).
+const GUNYAH_PCIE_ECAM: (u64, u64) = (0x0001_0000, 0x0100_0000);
+const GUNYAH_PCIE_MMIO: (u64, u64) = (0x1000_0000, 0x1000_0000);
+const GUNYAH_HIGH_PCIE_MMIO: (u64, u64) = (0x2000_0000, 0x1dff_0000);
+const GUNYAH_PCIE_PIO: (u64, u64) = (0x3dff_0000, 0x0001_0000);
+
 impl StdMachine {
+    fn mem_range(&self) -> (u64, u64) {
+        if self.base.is_gunyah() {
+            (GUNYAH_RAM_BASE, GUNYAH_MAX_VM_SIZE)
+        } else {
+            MEM_LAYOUT[LayoutEntryType::Mem as usize]
+        }
+    }
+
+    fn pcie_ecam_range(&self) -> (u64, u64) {
+        if self.base.is_gunyah() {
+            GUNYAH_PCIE_ECAM
+        } else {
+            MEM_LAYOUT[LayoutEntryType::HighPcieEcam as usize]
+        }
+    }
+
+    fn pcie_mmio_range(&self) -> (u64, u64) {
+        if self.base.is_gunyah() {
+            GUNYAH_PCIE_MMIO
+        } else {
+            MEM_LAYOUT[LayoutEntryType::PcieMmio as usize]
+        }
+    }
+
+    fn pcie_pio_range(&self) -> (u64, u64) {
+        if self.base.is_gunyah() {
+            GUNYAH_PCIE_PIO
+        } else {
+            MEM_LAYOUT[LayoutEntryType::PciePio as usize]
+        }
+    }
+
+    fn high_pcie_mmio_range(&self) -> (u64, u64) {
+        if self.base.is_gunyah() {
+            GUNYAH_HIGH_PCIE_MMIO
+        } else {
+            MEM_LAYOUT[LayoutEntryType::HighPcieMmio as usize]
+        }
+    }
+
     pub fn new(vm_config: &VmConfig) -> Result<Self> {
         let free_irqs = (
             IRQ_MAP[IrqEntryType::Sysbus as usize].0,
@@ -159,15 +209,30 @@ impl StdMachine {
         );
         let base = MachineBase::new(vm_config, free_irqs, mmio_region)?;
         let sys_mem = base.sys_mem.clone();
+        let (ecam, mmio, pio, high_mmio) = if base.is_gunyah() {
+            (
+                GUNYAH_PCIE_ECAM,
+                GUNYAH_PCIE_MMIO,
+                GUNYAH_PCIE_PIO,
+                GUNYAH_HIGH_PCIE_MMIO,
+            )
+        } else {
+            (
+                MEM_LAYOUT[LayoutEntryType::HighPcieEcam as usize],
+                MEM_LAYOUT[LayoutEntryType::PcieMmio as usize],
+                MEM_LAYOUT[LayoutEntryType::PciePio as usize],
+                MEM_LAYOUT[LayoutEntryType::HighPcieMmio as usize],
+            )
+        };
 
         Ok(StdMachine {
             base,
             pci_host: Arc::new(Mutex::new(PciHost::new(
                 &sys_mem,
-                MEM_LAYOUT[LayoutEntryType::HighPcieEcam as usize],
-                MEM_LAYOUT[LayoutEntryType::PcieMmio as usize],
-                MEM_LAYOUT[LayoutEntryType::PciePio as usize],
-                MEM_LAYOUT[LayoutEntryType::HighPcieMmio as usize],
+                ecam,
+                mmio,
+                pio,
+                high_mmio,
                 IRQ_MAP[IrqEntryType::Pcie as usize].0,
             ))),
             power_button: Arc::new(
@@ -192,13 +257,22 @@ impl StdMachine {
             ),
             dtb_vec: Vec::new(),
             boot_order_list: Arc::new(Mutex::new(Vec::new())),
-            #[cfg(all(target_env = "ohos", feature = "ohui_srv"))]
+            #[cfg(feature = "ohui_srv")]
             ohui_server: None,
         })
     }
 
     pub fn handle_reset_request(vm: &Arc<Mutex<Self>>) -> Result<()> {
         let mut locked_vm = vm.lock().unwrap();
+        if locked_vm.base.is_gunyah() {
+            log::info!("Gunyah VM received PSCI reset; emitting QMP Reset and shutting down cleanly");
+            if QmpChannel::is_connected() {
+                let reset_msg = qmp_schema::Reset { guest: true };
+                event!(Reset; reset_msg);
+            }
+            let _ = locked_vm.shutdown_req.write(1);
+            return Ok(());
+        }
         let mut fdt_addr: u64 = 0;
         let vm_state = *locked_vm.base.vm_state.lock().unwrap();
         let cpus = &locked_vm.base.cpus;
@@ -368,7 +442,7 @@ impl StdMachine {
         None
     }
 
-    #[cfg(all(target_env = "ohos", feature = "ohui_srv"))]
+    #[cfg(feature = "ohui_srv")]
     fn add_ohui_server(&mut self, vm_config: &VmConfig) -> Result<()> {
         if let Some(dpy) = vm_config.display.as_ref() {
             if dpy.display_type != "ohui" {
@@ -384,30 +458,21 @@ impl StdMachineOps for StdMachine {
     fn init_pci_host(&self) -> Result<()> {
         let root_bus = Arc::downgrade(&self.pci_host.lock().unwrap().child_bus().unwrap());
         let mmconfig_region_ops = PciHost::build_mmconfig_ops(self.pci_host.clone());
-        let mmconfig_region = Region::init_io_region(
-            MEM_LAYOUT[LayoutEntryType::HighPcieEcam as usize].1,
-            mmconfig_region_ops,
-            "PcieEcamIo",
-        );
+        let ecam = self.pcie_ecam_range();
+        let mmconfig_region = Region::init_io_region(ecam.1, mmconfig_region_ops, "PcieEcamIo");
         self.base
             .sys_mem
             .root()
-            .add_subregion(
-                mmconfig_region,
-                MEM_LAYOUT[LayoutEntryType::HighPcieEcam as usize].0,
-            )
+            .add_subregion(mmconfig_region, ecam.0)
             .with_context(|| "Failed to register ECAM in memory space.")?;
 
         let pio_region_ops = PciHost::build_pio_addr_ops();
-        let pio_region = Region::init_io_region(
-            MEM_LAYOUT[LayoutEntryType::PciePio as usize].1,
-            pio_region_ops,
-            "PciePio",
-        );
+        let pio = self.pcie_pio_range();
+        let pio_region = Region::init_io_region(pio.1, pio_region_ops, "PciePio");
         self.base
             .sys_mem
             .root()
-            .add_subregion(pio_region, MEM_LAYOUT[LayoutEntryType::PciePio as usize].0)
+            .add_subregion(pio_region, pio.0)
             .with_context(|| "Failed to register PCIE PIO in memory space.")?;
 
         let pcihost_root = PciHostRoot::new(root_bus);
@@ -418,7 +483,8 @@ impl StdMachineOps for StdMachine {
     }
 
     fn add_fwcfg_device(&mut self, nr_cpus: u8) -> Result<Option<Arc<Mutex<dyn FwCfgOps>>>> {
-        if self.base.vm_config.lock().unwrap().pflashs.is_none() {
+        if self.base.is_gunyah() || self.base.vm_config.lock().unwrap().pflashs.is_none() {
+            // Gunyah cannot serve fw_cfg DMA into LEND private RAM; edk2-gunyah consumes FDT directly.
             return Ok(None);
         }
 
@@ -480,34 +546,34 @@ impl MachineOps for StdMachine {
         mem_config: &MachineMemConfig,
     ) -> Result<()> {
         let vm_ram = self.get_vm_ram();
-
-        let layout_size = MEM_LAYOUT[LayoutEntryType::Mem as usize].1;
-        let ram = Region::init_alias_region(
-            vm_ram.clone(),
-            0,
-            std::cmp::min(layout_size, mem_config.mem_size),
-            "pc_ram",
-        );
-        sys_mem
-            .root()
-            .add_subregion(ram, MEM_LAYOUT[LayoutEntryType::Mem as usize].0)?;
+        let (mem_base, layout_size) = self.mem_range();
+        let total_size = std::cmp::min(layout_size, mem_config.mem_size);
+        if self.base.is_gunyah() {
+            let (swiotlb_base, swiotlb_size) = self.base.gunyah_swiotlb_range(total_size);
+            let main_size = total_size - swiotlb_size;
+            let ram = Region::init_alias_region(vm_ram.clone(), 0, main_size, "pc_ram");
+            sys_mem.root().add_subregion(ram, mem_base)?;
+            self.base
+                .init_gunyah_swiotlb(sys_mem, swiotlb_base, swiotlb_size)?;
+        } else {
+            let ram = Region::init_alias_region(vm_ram.clone(), 0, total_size, "pc_ram");
+            sys_mem.root().add_subregion(ram, mem_base)?;
+        }
         Ok(())
     }
 
     fn expected_alias_region_states(&self, mem_config: &MachineMemConfig) -> Vec<AliasRegionState> {
+        let (mem_base, layout_size) = self.mem_range();
         vec![AliasRegionState {
             name: "pc_ram".to_string(),
             alias_offset: 0,
-            offset: MEM_LAYOUT[LayoutEntryType::Mem as usize].0,
-            size: std::cmp::min(
-                MEM_LAYOUT[LayoutEntryType::Mem as usize].1,
-                mem_config.mem_size,
-            ),
+            offset: mem_base,
+            size: std::cmp::min(layout_size, mem_config.mem_size),
         }]
     }
 
     fn get_plug_addr_base(&self, mem_config: &MachineMemConfig) -> u64 {
-        MEM_LAYOUT[LayoutEntryType::Mem as usize]
+        self.mem_range()
             .0
             .checked_add(mem_config.mem_size)
             .unwrap()
@@ -628,6 +694,33 @@ impl MachineOps for StdMachine {
         let pl011 = PL011::new(config.clone(), &self.base.sysbus, region_base, region_size)
             .with_context(|| "Failed to create PL011")?;
         pl011.realize().with_context(|| "Failed to realize PL011")?;
+        if self.base.is_gunyah() {
+            // edk2-gunyah DynamicTableManagerDxe installs ACPI tables in order:
+            // FACP, GTDT, APIC, SPCR, DSDT, SSDT(CPU), DBG2, SSDT(Serial), MCFG, SSDT(PCI0), IORT
+            // and aborts the loop on the first EFI_ERROR. ConfigurationManagerDxe assigns
+            // UART #1 (stdout-path) -> SPCR, UART #2 -> DBG2, UART #3 -> SSDT(Serial).
+            // Provide two auxiliary null-sink PL011 UARTs so DBG2 and SSDT(Serial) succeed
+            // and MCFG + SSDT(PCI0) are installed for Windows 11 ARM64.
+            for idx in 1..=2u64 {
+                let aux_cfg = SerialConfig {
+                    chardev: ChardevConfig {
+                        classtype: ChardevType::Null {
+                            id: format!("gunyah_aux_uart{}", idx),
+                        },
+                    },
+                };
+                let aux_pl011 = PL011::new(
+                    aux_cfg,
+                    &self.base.sysbus,
+                    region_base + idx * region_size,
+                    region_size,
+                )
+                .with_context(|| format!("Failed to create Gunyah aux PL011 #{}", idx))?;
+                aux_pl011
+                    .realize()
+                    .with_context(|| format!("Failed to realize Gunyah aux PL011 #{}", idx))?;
+            }
+        }
         let mut bs = self.base.boot_source.lock().unwrap();
         bs.kernel_cmdline.push(Param {
             param_type: "earlycon".to_string(),
@@ -640,12 +733,12 @@ impl MachineOps for StdMachine {
         syscall_whitelist()
     }
 
-    #[cfg(all(target_env = "ohos", feature = "ohui_srv"))]
+    #[cfg(feature = "ohui_srv")]
     fn update_ohui_srv(&mut self, passthru: bool) {
         self.ohui_server.as_ref().unwrap().set_passthru(passthru);
     }
 
-    #[cfg(all(target_env = "ohos", feature = "ohui_srv"))]
+    #[cfg(feature = "ohui_srv")]
     fn get_ohui_fb(&self) -> Option<FileBackend> {
         match &self.ohui_server {
             Some(server) => server.get_ohui_fb(),
@@ -673,6 +766,46 @@ impl MachineOps for StdMachine {
         let locked_hypervisor = locked_vm.base.hypervisor.lock().unwrap();
         locked_hypervisor.init_machine(&locked_vm.base.sys_mem)?;
         drop(locked_hypervisor);
+        if locked_vm.base.is_gunyah() {
+            // Gunyah LEND RAM is private to the VM (removed from host stage-2);
+            // using MAP_PRIVATE|MAP_ANONYMOUS enables 2 MiB-aligned THP PMD folios
+            // (128x less Gunyah EL2 stage-2 page table overhead than 4 KiB shmem).
+            if vm_config.machine_config.mem_config.mem_share {
+                log::info!("Gunyah: switching main LEND RAM from mem-share to private 2 MiB THP anon mapping");
+                vm_config.machine_config.mem_config.mem_share = false;
+            }
+            // On <= 12 GiB hosts without a reserved 2 MiB hugepage pool, demand-faulted
+            // 4 KiB LEND pages consume Gunyah EL2's fixed per-VM stage-2 page-table pool
+            // (~1.8 GiB ceiling). Capping total guest RAM to 1792 MiB (1648 MiB LEND +
+            // 144 MiB SHARE) guarantees the entire VM fits within EL2's stage-2 pool even
+            // when host memory is fragmented after long uptime.
+            const GUNYAH_LOW_HOST_CAP: u64 = 1792 * 1024 * 1024;
+            const HOST_RAM_THRESHOLD_KB: u64 = 14 * 1024 * 1024;
+            let host_mem_kb = std::fs::read_to_string("/proc/meminfo")
+                .ok()
+                .and_then(|s| {
+                    s.lines()
+                        .find(|l| l.starts_with("MemTotal:"))
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .and_then(|v| v.parse::<u64>().ok())
+                })
+                .unwrap_or(u64::MAX);
+            if host_mem_kb < HOST_RAM_THRESHOLD_KB
+                && vm_config.machine_config.mem_config.mem_size > GUNYAH_LOW_HOST_CAP
+            {
+                log::info!(
+                    "Gunyah: capping guest RAM from {} MiB to {} MiB on {} MiB host for 2 MiB THP headroom",
+                    vm_config.machine_config.mem_config.mem_size >> 20,
+                    GUNYAH_LOW_HOST_CAP >> 20,
+                    host_mem_kb >> 10
+                );
+                vm_config.machine_config.mem_config.mem_size = GUNYAH_LOW_HOST_CAP;
+                vm_config.machine_config.mem_config.max_size = GUNYAH_LOW_HOST_CAP;
+                vm_config.machine_config.mem_config.current_size = GUNYAH_LOW_HOST_CAP;
+            }
+            locked_vm.base.vm_config.lock().unwrap().machine_config.mem_config =
+                vm_config.machine_config.mem_config.clone();
+        }
         locked_vm.init_memory(
             &vm_config.machine_config.mem_config,
             &locked_vm.base.sys_mem,
@@ -684,10 +817,42 @@ impl MachineOps for StdMachine {
             .with_context(|| MachineError::InitPCIeHostErr)?;
         let fwcfg = locked_vm.add_fwcfg_device(nr_cpus)?;
 
-        let boot_config = Some(
-            locked_vm
-                .load_boot_source(fwcfg.as_ref(), MEM_LAYOUT[LayoutEntryType::Mem as usize].0)?,
-        );
+        let mem_base = locked_vm.mem_range().0;
+        let mut boot_config = Some(locked_vm.load_boot_source(fwcfg.as_ref(), mem_base)?);
+
+        // On Gunyah, GPA 0x0 cannot host executable pflash. If booting UEFI via pflash unit=0
+        // without an explicit -kernel, load the firmware image (e.g. edk2-gunyah.fd) directly
+        // into LEND RAM at `mem_base + 0x20_0000` and set boot_pc there!
+        if locked_vm.base.is_gunyah()
+            && vm_config.boot_source.kernel_file.is_none()
+            && vm_config.pflashs.is_some()
+        {
+            if let Some(pflash0) = vm_config
+                .pflashs
+                .as_ref()
+                .and_then(|v| v.iter().find(|d| d.unit == Some(0)))
+            {
+                let mut fw_file = std::fs::File::open(&pflash0.path_on_host).with_context(|| {
+                    format!("Gunyah: failed to open firmware {}", pflash0.path_on_host)
+                })?;
+                let fw_len = fw_file.metadata()?.len();
+                let fw_gpa = mem_base;
+                locked_vm
+                    .base
+                    .sys_mem
+                    .write(&mut fw_file, GuestAddress(fw_gpa), fw_len, AddressAttr::Ram)
+                    .with_context(|| "Gunyah: failed to write UEFI firmware into guest RAM")?;
+                if let Some(bc) = boot_config.as_mut() {
+                    bc.boot_pc = fw_gpa;
+                }
+                log::info!(
+                    "Gunyah: loaded pflash0 firmware {} ({} bytes) at GPA 0x{:x}",
+                    pflash0.path_on_host,
+                    fw_len,
+                    fw_gpa
+                );
+            }
+        }
         let cpu_config = locked_vm.load_cpu_features(vm_config)?;
 
         let hypervisor = locked_vm.base.hypervisor.clone();
@@ -710,7 +875,7 @@ impl MachineOps for StdMachine {
             vm_config.machine_config.max_cpus,
         )?;
 
-        #[cfg(all(target_env = "ohos", feature = "ohui_srv"))]
+        #[cfg(feature = "ohui_srv")]
         locked_vm.add_ohui_server(vm_config)?;
 
         locked_vm
@@ -718,6 +883,15 @@ impl MachineOps for StdMachine {
             .with_context(|| "Failed to add devices")?;
 
         if let Some(boot_cfg) = boot_config {
+            if locked_vm.base.is_gunyah() {
+                locked_vm.base.register_gunyah_sysbus_doorbells()?;
+                let hv = locked_vm.base.hypervisor.lock().unwrap();
+                let pcie_irq_start = IRQ_MAP[IrqEntryType::Pcie as usize].0 as u32;
+                let pcie_irq_end = IRQ_MAP[IrqEntryType::Pcie as usize].1 as u32;
+                for spi in pcie_irq_start..=pcie_irq_end {
+                    hv.ensure_irq_doorbell(spi, true)?;
+                }
+            }
             let mut fdt_helper = FdtBuilder::new();
             locked_vm
                 .generate_fdt_node(&mut fdt_helper)
@@ -734,12 +908,19 @@ impl MachineOps for StdMachine {
                         AddressAttr::Ram,
                     )
                     .with_context(|| MachineError::WrtFdtErr(boot_cfg.fdt_addr, fdt_vec.len()))?;
+                locked_vm
+                    .base
+                    .hypervisor
+                    .lock()
+                    .unwrap()
+                    .prepare_vm_start(boot_cfg.boot_pc, boot_cfg.fdt_addr, fdt_vec.len() as u64)
+                    .with_context(|| "Failed to start Gunyah VM")?;
             }
         }
 
         let mut mem_array = Vec::new();
         let mem_size = vm_config.machine_config.mem_config.mem_size;
-        mem_array.push((MEM_LAYOUT[LayoutEntryType::Mem as usize].0, mem_size));
+        mem_array.push((locked_vm.mem_range().0, mem_size));
         locked_vm
             .build_smbios(fwcfg.as_ref(), mem_array.clone())
             .with_context(|| "Failed to build SMBIOS data")?;
@@ -757,13 +938,15 @@ impl MachineOps for StdMachine {
                 }
             });
 
-        locked_vm
-            .build_acpi_tables(
-                fwcfg.as_ref(),
-                #[cfg(feature = "tpm")]
-                tpm_enable,
-            )
-            .with_context(|| "Failed to build ACPI tables")?;
+        if !locked_vm.base.is_gunyah() {
+            locked_vm
+                .build_acpi_tables(
+                    fwcfg.as_ref(),
+                    #[cfg(feature = "tpm")]
+                    tpm_enable,
+                )
+                .with_context(|| "Failed to build ACPI tables")?;
+        }
 
         locked_vm
             .reset_fwcfg_boot_order()
@@ -791,6 +974,11 @@ impl MachineOps for StdMachine {
     }
 
     fn add_pflash_device(&mut self, configs: &[DriveConfig]) -> Result<()> {
+        if self.base.is_gunyah() {
+            // SM8850 Gunyah does not support executable flash at GPA 0x0; firmware image
+            // is loaded directly into LEND RAM at 0x8000_0000 in StdMachine::realize().
+            return Ok(());
+        }
         let mut configs_vec = configs.to_vec();
         configs_vec.sort_by_key(|c| c.unit.unwrap());
         let sector_len: u32 = 1024 * 256;
@@ -829,7 +1017,7 @@ impl MachineOps for StdMachine {
     #[allow(unused_variables)]
     fn display_init(&mut self, vm_config: &mut VmConfig) -> Result<()> {
         // GTK display init.
-        #[cfg(any(feature = "gtk", all(target_env = "ohos", feature = "ohui_srv")))]
+        #[cfg(any(feature = "gtk", feature = "ohui_srv"))]
         match vm_config.display {
             #[cfg(feature = "gtk")]
             Some(ref ds_cfg) if ds_cfg.display_type == "gtk" => {
@@ -844,7 +1032,7 @@ impl MachineOps for StdMachine {
                     .with_context(|| "Failed to init GTK display!")?;
             }
             // OHUI server init.
-            #[cfg(all(target_env = "ohos", feature = "ohui_srv"))]
+            #[cfg(feature = "ohui_srv")]
             Some(ref ds_cfg) if ds_cfg.display_type == "ohui" => {
                 ohui_init(self.ohui_server.as_ref().unwrap().clone(), ds_cfg)
                     .with_context(|| "Failed to init OH UI server!")?;
@@ -885,13 +1073,19 @@ impl MachineOps for StdMachine {
         Some(self.boot_order_list.clone())
     }
 
-    #[cfg(all(target_env = "ohos", feature = "ohui_srv"))]
+    #[cfg(feature = "ohui_srv")]
     fn get_token_id(&self) -> Option<Arc<RwLock<u64>>> {
         self.ohui_server.as_ref().map(|srv| srv.token_id.clone())
     }
 }
 
 pub(crate) fn arch_ioctl_allow_list(bpf_rule: BpfRule) -> BpfRule {
+    use hypervisor::gunyah::sys::{
+        GH_VM_ANDROID_LEND_USER_MEM, GH_VM_SET_USER_MEM_REGION, GUNYAH_CREATE_VM,
+        GUNYAH_VCPU_MMAP_SIZE, GUNYAH_VCPU_RUN, GUNYAH_VM_ADD_FUNCTION,
+        GUNYAH_VM_REMOVE_FUNCTION, GUNYAH_VM_SET_BOOT_CONTEXT, GUNYAH_VM_SET_DTB_CONFIG,
+        GUNYAH_VM_START,
+    };
     bpf_rule
         .add_constraint(SeccompCmpOpt::Eq, 1, KVM_GET_ONE_REG() as u32)
         .add_constraint(SeccompCmpOpt::Eq, 1, KVM_GET_DEVICE_ATTR() as u32)
@@ -899,6 +1093,16 @@ pub(crate) fn arch_ioctl_allow_list(bpf_rule: BpfRule) -> BpfRule {
         .add_constraint(SeccompCmpOpt::Eq, 1, KVM_ARM_VCPU_INIT() as u32)
         .add_constraint(SeccompCmpOpt::Eq, 1, KVM_IRQ_LINE() as u32)
         .add_constraint(SeccompCmpOpt::Eq, 1, KVM_SET_ONE_REG() as u32)
+        .add_constraint(SeccompCmpOpt::Eq, 1, GUNYAH_CREATE_VM() as u32)
+        .add_constraint(SeccompCmpOpt::Eq, 1, GH_VM_SET_USER_MEM_REGION() as u32)
+        .add_constraint(SeccompCmpOpt::Eq, 1, GH_VM_ANDROID_LEND_USER_MEM() as u32)
+        .add_constraint(SeccompCmpOpt::Eq, 1, GUNYAH_VM_SET_DTB_CONFIG() as u32)
+        .add_constraint(SeccompCmpOpt::Eq, 1, GUNYAH_VM_START() as u32)
+        .add_constraint(SeccompCmpOpt::Eq, 1, GUNYAH_VM_ADD_FUNCTION() as u32)
+        .add_constraint(SeccompCmpOpt::Eq, 1, GUNYAH_VM_REMOVE_FUNCTION() as u32)
+        .add_constraint(SeccompCmpOpt::Eq, 1, GUNYAH_VCPU_RUN() as u32)
+        .add_constraint(SeccompCmpOpt::Eq, 1, GUNYAH_VCPU_MMAP_SIZE() as u32)
+        .add_constraint(SeccompCmpOpt::Eq, 1, GUNYAH_VM_SET_BOOT_CONTEXT() as u32)
 }
 
 pub(crate) fn arch_syscall_whitelist() -> Vec<BpfRule> {
@@ -907,6 +1111,8 @@ pub(crate) fn arch_syscall_whitelist() -> Vec<BpfRule> {
         BpfRule::new(libc::SYS_mkdirat),
         BpfRule::new(libc::SYS_unlinkat),
         BpfRule::new(libc::SYS_rt_sigaction),
+        BpfRule::new(libc::SYS_nanosleep),
+        BpfRule::new(libc::SYS_clock_nanosleep),
         #[cfg(target_env = "gnu")]
         BpfRule::new(libc::SYS_rseq),
         #[cfg(target_env = "gnu")]
@@ -1360,13 +1566,13 @@ trait CompileFDTHelper {
 
 impl CompileFDTHelper for StdMachine {
     fn generate_pci_host_node(&self, fdt: &mut FdtBuilder) -> Result<()> {
-        let pcie_ecam_base = MEM_LAYOUT[LayoutEntryType::HighPcieEcam as usize].0;
-        let pcie_ecam_size = MEM_LAYOUT[LayoutEntryType::HighPcieEcam as usize].1;
-        let pcie_buses_num = MEM_LAYOUT[LayoutEntryType::HighPcieEcam as usize].1 >> 20;
+        let (pcie_ecam_base, pcie_ecam_size) = self.pcie_ecam_range();
+        let pcie_buses_num = pcie_ecam_size >> 20;
         let node = format!("pcie@{:x}", pcie_ecam_base);
         let pci_node_dep = fdt.begin_node(&node)?;
         fdt.set_property_string("compatible", "pci-host-ecam-generic")?;
         fdt.set_property_string("device_type", "pci")?;
+        fdt.set_property("dma-coherent", &[])?;
         fdt.set_property_array_u64("reg", &[pcie_ecam_base, pcie_ecam_size])?;
         fdt.set_property_array_u32("bus-range", &[0, (pcie_buses_num - 1) as u32])?;
         fdt.set_property_u32("linux,pci-domain", 0)?;
@@ -1374,24 +1580,21 @@ impl CompileFDTHelper for StdMachine {
         fdt.set_property_u32("#size-cells", 2)?;
         fdt.set_property_u32("#interrupt-cells", 1)?;
 
-        let high_pcie_mmio_base = MEM_LAYOUT[LayoutEntryType::HighPcieMmio as usize].0;
-        let high_pcie_mmio_size = MEM_LAYOUT[LayoutEntryType::HighPcieMmio as usize].1;
+        let (high_pcie_mmio_base, high_pcie_mmio_size) = self.high_pcie_mmio_range();
         let fdt_pci_mmio_type_64bit: u32 = device_tree::FDT_PCI_RANGE_MMIO_64BIT;
         let high_mmio_base_hi: u32 = (high_pcie_mmio_base >> 32) as u32;
         let high_mmio_base_lo: u32 = (high_pcie_mmio_base & 0xffff_ffff) as u32;
         let high_mmio_size_hi: u32 = (high_pcie_mmio_size >> 32) as u32;
         let high_mmio_size_lo: u32 = (high_pcie_mmio_size & 0xffff_ffff) as u32;
 
-        let pcie_mmio_base = MEM_LAYOUT[LayoutEntryType::PcieMmio as usize].0;
-        let pcie_mmio_size = MEM_LAYOUT[LayoutEntryType::PcieMmio as usize].1;
+        let (pcie_mmio_base, pcie_mmio_size) = self.pcie_mmio_range();
         let fdt_pci_mmio_type: u32 = device_tree::FDT_PCI_RANGE_MMIO;
         let mmio_base_hi: u32 = (pcie_mmio_base >> 32) as u32;
         let mmio_base_lo: u32 = (pcie_mmio_base & 0xffff_ffff) as u32;
         let mmio_size_hi: u32 = (pcie_mmio_size >> 32) as u32;
         let mmio_size_lo: u32 = (pcie_mmio_size & 0xffff_ffff) as u32;
 
-        let pcie_pio_base = MEM_LAYOUT[LayoutEntryType::PciePio as usize].0;
-        let pcie_pio_size = MEM_LAYOUT[LayoutEntryType::PciePio as usize].1;
+        let (pcie_pio_base, pcie_pio_size) = self.pcie_pio_range();
         let fdt_pci_pio_type: u32 = device_tree::FDT_PCI_RANGE_IOPORT;
         let pio_base_hi: u32 = (pcie_pio_base >> 32) as u32;
         let pio_base_lo: u32 = (pcie_pio_base & 0xffff_ffff) as u32;
@@ -1427,10 +1630,15 @@ impl CompileFDTHelper for StdMachine {
 
         let pcie_irq_base = IRQ_MAP[IrqEntryType::Pcie as usize].0 as u32;
         let pin_num = u32::from(PCI_PIN_NUM);
+        // On Gunyah, edk2-gunyah ConfigurationManagerDxe translates FDT interrupt-map
+        // directly into ACPI _PRT entries without applying interrupt-map-mask, and
+        // SsdtPciExpressLib rejects > 31 unique slots (`if (DeviceCount > 0x1F)`).
+        // Emit explicit routes for 16 PCI slots (0..16), covering all root-bus devices.
+        let slot_num: u32 = if self.base.is_gunyah() { 16 } else { pin_num };
         let map_len =
-            usize::from(PCI_PIN_NUM) * usize::from(PCI_PIN_NUM) * PCI_INTX_MAP_ENTRY_CELLS;
+            (slot_num as usize) * usize::from(PCI_PIN_NUM) * PCI_INTX_MAP_ENTRY_CELLS;
         let mut irq_map = Vec::with_capacity(map_len);
-        for slot in 0..pin_num {
+        for slot in 0..slot_num {
             let devfn = slot << PCI_DEVFN_SLOT_SHIFT;
             for pin in 0..pin_num {
                 let irq = pcie_irq_base + ((pin + slot) % pin_num);
@@ -1449,29 +1657,45 @@ impl CompileFDTHelper for StdMachine {
             }
         }
         fdt.set_property_array_u32("interrupt-map", &irq_map)?;
-        let slot_mask = (pin_num - 1) << (PCI_DEVFN_SLOT_SHIFT + PCI_FDT_DEVFN_SHIFT);
+        let slot_mask = (slot_num - 1) << (PCI_DEVFN_SLOT_SHIFT + PCI_FDT_DEVFN_SHIFT);
         fdt.set_property_array_u32("interrupt-map-mask", &[slot_mask, 0, 0, PCI_INTX_PIN_MASK])?;
 
-        fdt.set_property_u32("msi-parent", device_tree::GIC_ITS_PHANDLE)?;
+        if self.base.is_gunyah() {
+            let total_mem = self
+                .base
+                .sys_mem
+                .memory_end_address()
+                .raw_value()
+                .saturating_sub(GUNYAH_RAM_BASE);
+            if self.base.gunyah_swiotlb_range(total_mem).1 > 0 {
+                fdt.set_property_u32("memory-region", device_tree::SWIOTLB_PHANDLE)?;
+            }
+        } else {
+            fdt.set_property_u32("msi-parent", device_tree::GIC_ITS_PHANDLE)?;
+        }
         fdt.end_node(pci_node_dep)
     }
 
     fn generate_memory_node(&self, fdt: &mut FdtBuilder) -> Result<()> {
+        let base_addr = self.mem_range().0;
         if self.base.numa_nodes.is_none() {
-            let mem_base = MEM_LAYOUT[LayoutEntryType::Mem as usize].0;
-            let mem_size = self.base.sys_mem.memory_end_address().raw_value()
-                - MEM_LAYOUT[LayoutEntryType::Mem as usize].0;
+            let mem_size = self
+                .base
+                .sys_mem
+                .memory_end_address()
+                .raw_value()
+                .saturating_sub(base_addr);
             let node = "memory";
             let memory_node_dep = fdt.begin_node(node)?;
             fdt.set_property_string("device_type", "memory")?;
-            fdt.set_property_array_u64("reg", &[mem_base, mem_size])?;
+            fdt.set_property_array_u64("reg", &[base_addr, mem_size])?;
             fdt.end_node(memory_node_dep)?;
 
             return Ok(());
         }
 
         // Set NUMA node information.
-        let mut mem_base = MEM_LAYOUT[LayoutEntryType::Mem as usize].0;
+        let mut mem_base = base_addr;
         for (id, node) in self.base.numa_nodes.as_ref().unwrap().iter().enumerate() {
             let mem_size = node.1.size;
             let node = format!("memory@{:x}", mem_base);
@@ -1520,6 +1744,21 @@ impl device_tree::CompileFDT for StdMachine {
         self.generate_memory_node(fdt)?;
         self.generate_chosen_node(fdt)?;
         self.generate_pci_host_node(fdt)?;
+        if self.base.is_gunyah() {
+            let mem_size = self
+                .base
+                .sys_mem
+                .memory_end_address()
+                .raw_value()
+                .saturating_sub(GUNYAH_RAM_BASE);
+            let swiotlb = self.base.gunyah_swiotlb_range(mem_size);
+            self.base.hypervisor.lock().unwrap().append_fdt_nodes(
+                fdt,
+                GUNYAH_RAM_BASE,
+                mem_size,
+                Some(swiotlb),
+            )?;
+        }
         fdt.end_node(node_dep)
     }
 }

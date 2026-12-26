@@ -11,7 +11,7 @@
 // See the Mulan PSL v2 for more details.
 
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -93,7 +93,17 @@ fn load_kernel(
     let mut kernel_image =
         File::open(kernel_path).with_context(|| BootLoaderError::BootLoaderOpenKernel)?;
     let kernel_size = kernel_image.metadata().unwrap().len();
-    let kernel_end = kernel_start + kernel_size;
+    // Honor ARM64 Image header `image_size` (offset 16, magic "ARMd" at offset 56) so DTB/initrd
+    // are never placed inside the kernel's runtime .bss region.
+    let mut header = [0u8; 64];
+    let image_span = if kernel_image.read_exact(&mut header).is_ok() && &header[56..60] == b"ARMd" {
+        let img_sz = u64::from_le_bytes(header[16..24].try_into().unwrap());
+        kernel_size.max(img_sz)
+    } else {
+        kernel_size
+    };
+    kernel_image.rewind()?;
+    let kernel_end = kernel_start + image_span;
 
     if let Some(fw_cfg) = fwcfg {
         let mut kernel_data = Vec::new();
@@ -208,27 +218,32 @@ pub fn load_linux(
     fwcfg: Option<&Arc<Mutex<dyn FwCfgOps>>>,
     write_guest_mem: bool,
 ) -> Result<AArch64BootLoader> {
-    // The memory layout is as follow:
-    // 1. dtb address: memory start
-    // 2. kernel address: memory start + AARCH64_KERNEL_OFFSET
-    // 3. initrd address: allocated by firmware (fw_cfg) or low memory (direct boot)
-    let dtb_addr = config.mem_start;
-    if sys_mem
-        .memory_end_address()
-        .raw_value()
-        .checked_sub(u64::from(util::device_tree::FDT_MAX_SIZE))
-        .filter(|addr| addr >= &config.mem_start)
-        .is_none()
-    {
-        return Err(anyhow!(BootLoaderError::DTBOverflow(
-            sys_mem.memory_end_address().raw_value()
-        )));
-    }
+    // On Gunyah (mem_start == 0x8000_0000), Gunyah RM requires the payload/kernel at
+    // mem_start (0x8000_0000) and the DTB at a non-zero offset inside RAM (e.g. mem_end - 2 MiB).
+    // On KVM (mem_start == 0x4000_0000), keep StratoVirt's standard layout (DTB at mem_start,
+    // kernel at mem_start + 2 MiB).
+    let is_gunyah_layout = config.mem_start == 0x8000_0000;
+    let mem_end = sys_mem.memory_end_address().raw_value();
+    let kernel_start = if is_gunyah_layout {
+        config.mem_start
+    } else {
+        config.mem_start + AARCH64_KERNEL_OFFSET
+    };
 
-    let kernel_start = config.mem_start + AARCH64_KERNEL_OFFSET;
-    let boot_pc = if fwcfg.is_some() { 0 } else { kernel_start };
+    let boot_pc = if fwcfg.is_some() && !is_gunyah_layout {
+        0
+    } else {
+        kernel_start
+    };
 
     if config.kernel.is_none() {
+        let dtb_addr = if is_gunyah_layout {
+            // Reserve 8 MiB at 0x8000_0000 for UEFI firmware image (e.g. edk2-gunyah.fd),
+            // placing DTB at 0x8080_0000 (2 MiB aligned).
+            config.mem_start + 0x80_0000
+        } else {
+            config.mem_start
+        };
         return Ok(AArch64BootLoader {
             boot_pc,
             initrd_start: 0,
@@ -246,6 +261,29 @@ pub fn load_linux(
     )
     .with_context(|| "Fail to load kernel")?;
 
+    let dtb_addr = if is_gunyah_layout {
+        // Place DTB immediately after kernel, aligned up to 2 MiB (0x8020_0000 for small kernels),
+        // matching crosvm's AARCH64_FDT_ALIGN layout expected by SM8850 Gunyah RM.
+        let aligned = (kernel_end.saturating_add(AARCH64_KERNEL_OFFSET - 1))
+            & !(AARCH64_KERNEL_OFFSET - 1);
+        aligned.max(config.mem_start + AARCH64_KERNEL_OFFSET)
+    } else {
+        if mem_end
+            .checked_sub(u64::from(util::device_tree::FDT_MAX_SIZE))
+            .filter(|addr| addr >= &config.mem_start)
+            .is_none()
+        {
+            return Err(anyhow!(BootLoaderError::DTBOverflow(mem_end)));
+        }
+        config.mem_start
+    };
+
+    let initrd_floor = if is_gunyah_layout {
+        dtb_addr + AARCH64_KERNEL_OFFSET
+    } else {
+        kernel_end
+    };
+
     let mut initrd_start = 0_u64;
     let mut initrd_size = 0_u64;
     if config.initrd.is_some() {
@@ -254,7 +292,7 @@ pub fn load_linux(
             config.initrd.as_ref().unwrap(),
             sys_mem,
             config.mem_start,
-            kernel_end,
+            initrd_floor,
             write_guest_mem,
         )
         .with_context(|| "Fail to load initrd")?;

@@ -54,6 +54,8 @@ pub enum VmState {
 pub enum HypervisorType {
     #[default]
     Kvm,
+    #[cfg(target_arch = "aarch64")]
+    Gunyah,
     Test,
 }
 
@@ -64,6 +66,8 @@ impl FromStr for HypervisorType {
         match s {
             // Note: "kvm:tcg" is a configuration compatible with libvirt.
             "kvm" | "kvm:tcg" => Ok(HypervisorType::Kvm),
+            #[cfg(target_arch = "aarch64")]
+            "gunyah" | "hmv" => Ok(HypervisorType::Gunyah),
             "test" => Ok(HypervisorType::Test),
             _ => Err(anyhow!("Not supported or invalid hypervisor type {}.", s)),
         }

@@ -143,7 +143,7 @@ pub struct VmConfig {
     pub hardware_signature: Option<u32>,
     #[cfg(feature = "vnc")]
     pub vnc: Option<VncConfig>,
-    #[cfg(any(feature = "gtk", all(target_env = "ohos", feature = "ohui_srv")))]
+    #[cfg(any(feature = "gtk", feature = "ohui_srv"))]
     pub display: Option<DisplayConfig>,
     #[cfg(feature = "usb_camera")]
     pub camera_backend: HashMap<String, CameraDevConfig>,

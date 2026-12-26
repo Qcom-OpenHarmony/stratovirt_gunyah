@@ -263,20 +263,78 @@ pub fn do_mmap(
         prot |= libc::PROT_WRITE;
     }
 
-    // SAFETY: The return value is checked.
-    let hva = unsafe {
-        libc::mmap(
-            std::ptr::null_mut(),
-            len as libc::size_t,
-            prot,
-            flags,
-            fd as libc::c_int,
-            offset as libc::off_t,
-        )
+    // For large 2 MiB-multiple anonymous private mappings (e.g. Gunyah LEND RAM),
+    // align the virtual address to 2 MiB and hint MADV_HUGEPAGE so Linux THP
+    // maps 2 MiB PMD folios at exact 2 MiB guest-physical boundaries.
+    const THP_2M: u64 = 2 * 1024 * 1024;
+    let hva = if file.is_none()
+        && !is_share
+        && !anonymous_hugetlb_2m
+        && len >= THP_2M
+        && len.is_multiple_of(THP_2M)
+    {
+        // SAFETY: Reserve `len + 2 MiB`, overmap the 2 MiB-aligned interior, unmap slack.
+        let reserve_len = (len + THP_2M) as libc::size_t;
+        let raw = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                reserve_len,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if raw == libc::MAP_FAILED {
+            return Err(std::io::Error::last_os_error()).with_context(|| "Mmap reserve failed.");
+        }
+        let raw_addr = raw as u64;
+        let aligned_addr = (raw_addr + THP_2M - 1) & !(THP_2M - 1);
+        let mapped = unsafe {
+            libc::mmap(
+                aligned_addr as *mut libc::c_void,
+                len as libc::size_t,
+                prot,
+                flags | libc::MAP_FIXED,
+                -1,
+                0,
+            )
+        };
+        if mapped == libc::MAP_FAILED {
+            unsafe { libc::munmap(raw, reserve_len) };
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| "Mmap 2 MiB aligned failed.");
+        }
+        let prefix = (aligned_addr - raw_addr) as libc::size_t;
+        if prefix > 0 {
+            unsafe { libc::munmap(raw, prefix) };
+        }
+        let suffix_start = (aligned_addr + len) as *mut libc::c_void;
+        let suffix = ((raw_addr + len + THP_2M) - (aligned_addr + len)) as libc::size_t;
+        if suffix > 0 {
+            unsafe { libc::munmap(suffix_start, suffix) };
+        }
+        unsafe {
+            libc::madvise(mapped, len as libc::size_t, libc::MADV_HUGEPAGE);
+        }
+        mapped
+    } else {
+        // SAFETY: The return value is checked.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len as libc::size_t,
+                prot,
+                flags,
+                fd as libc::c_int,
+                offset as libc::off_t,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(std::io::Error::last_os_error()).with_context(|| "Mmap failed.");
+        }
+        ptr
     };
-    if hva == libc::MAP_FAILED {
-        return Err(std::io::Error::last_os_error()).with_context(|| "Mmap failed.");
-    }
     if !dump_guest_core {
         // SAFETY: The hva and len are mmap-ed above and are verified.
         unsafe { set_memory_undumpable(hva, len) };

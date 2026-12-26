@@ -261,11 +261,22 @@ impl OhUiMsgHandler {
         }
 
         let hdr = &reader.header;
-        let event_type = hdr.event_type;
+        let raw_event_type = hdr.event_type;
         let body_size = hdr.size as usize;
 
-        if event_type >= EventType::Max {
-            error!("unsupported event type {:?}", event_type);
+        let Some(event_type) = hdr.try_event_type() else {
+            warn!(
+                "ohui_srv: ignoring unknown OHOS event_type={} (size={})",
+                raw_event_type, body_size
+            );
+            reader.clear();
+            return Ok(());
+        };
+        if event_type == EventType::VmCtrlInfo {
+            warn!(
+                "ohui_srv: ignoring VmCtrlInfo event (size={})",
+                body_size
+            );
             reader.clear();
             return Ok(());
         }
@@ -277,7 +288,7 @@ impl OhUiMsgHandler {
 
         trace::trace_scope_start!(handle_msg, args = (&event_type));
 
-        let body_bytes = reader.body.as_ref().unwrap();
+        let body_bytes = reader.body.as_deref().unwrap_or(&[]);
 
         if event_type == EventType::Greet {
             let body = GreetEvent::from_bytes(&body_bytes[..body_size]).unwrap();
@@ -517,7 +528,7 @@ impl OhUiMsgHandler {
     pub fn send_windowinfo(&self, w: u32, h: u32) {
         self.state.lock().unwrap().update_window_info(w, h);
         if let Some(writer) = self.writer.lock().unwrap().as_mut() {
-            let body = WindowInfoEvent::new(w, h);
+            let body = super::msg::GuestScreenInfoEvent::new(0, w, h);
             if let Err(e) = writer.send_message(EventType::WindowInfo, &body) {
                 error!("send_windowinfo: failed to send message with error {e}");
             }
@@ -620,38 +631,55 @@ static MSG_HANDLER_TABLE: LazyLock<Vec<MsgHandleFunc>> = LazyLock::new(|| {
         Box::new(tp_swipe_handler),
         // ExpandedScreen    19
         Box::new(expanded_screen_handler),
+        // SnapshotState     20
+        Box::new(stub_handler),
+        // HostWindowInfo    21
+        Box::new(host_window_info_handler),
     ]
 });
+
+fn host_window_info_handler(msg_handler: &OhUiMsgHandler, body_bytes: &[u8]) -> Result<()> {
+    if let Some(body) = super::msg::GuestScreenInfoEvent::from_bytes(body_bytes) {
+        let wi = WindowInfoEvent::new(body.width, body.height);
+        msg_handler.handle_windowinfo(&wi);
+    }
+    Ok(())
+}
 
 fn stub_handler(_msg_handler: &OhUiMsgHandler, _body_bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
 fn window_info_handler(msg_handler: &OhUiMsgHandler, body_bytes: &[u8]) -> Result<()> {
-    let body = WindowInfoEvent::from_bytes(body_bytes).unwrap();
-    info!("{:?}", body);
-    msg_handler.handle_windowinfo(body);
+    if let Some(body) = super::msg::GuestScreenInfoEvent::from_bytes(body_bytes) {
+        let wi = WindowInfoEvent::new(body.width, body.height);
+        info!("{:?}", body);
+        msg_handler.handle_windowinfo(&wi);
+    } else if let Some(body) = WindowInfoEvent::from_bytes(body_bytes) {
+        info!("{:?}", body);
+        msg_handler.handle_windowinfo(&body);
+    }
     Ok(())
 }
 
 fn mouse_button_handler(msg_handler: &OhUiMsgHandler, body_bytes: &[u8]) -> Result<()> {
     let body = MouseButtonEvent::from_bytes(body_bytes).unwrap();
-    msg_handler.handle_mouse_button(body)
+    msg_handler.handle_mouse_button(&body)
 }
 
 fn mouse_motion_handler(msg_handler: &OhUiMsgHandler, body_bytes: &[u8]) -> Result<()> {
     let body = MouseMotionEvent::from_bytes(body_bytes).unwrap();
-    msg_handler.handle_mouse_motion(body)
+    msg_handler.handle_mouse_motion(&body)
 }
 
 fn keyboard_handler(msg_handler: &OhUiMsgHandler, body_bytes: &[u8]) -> Result<()> {
     let body = KeyboardEvent::from_bytes(body_bytes).unwrap();
-    msg_handler.handle_keyboard(body)
+    msg_handler.handle_keyboard(&body)
 }
 
 fn scroll_handler(msg_handler: &OhUiMsgHandler, body_bytes: &[u8]) -> Result<()> {
     let body = ScrollEvent::from_bytes(body_bytes).unwrap();
-    msg_handler.handle_scroll(body)
+    msg_handler.handle_scroll(&body)
 }
 
 fn greet_handler(msg_handler: &OhUiMsgHandler, body_bytes: &[u8]) -> Result<()> {
@@ -670,7 +698,7 @@ fn greet_handler(msg_handler: &OhUiMsgHandler, body_bytes: &[u8]) -> Result<()> 
 
 fn focus_handler(msg_handler: &OhUiMsgHandler, body_bytes: &[u8]) -> Result<()> {
     let body = FocusEvent::from_bytes(body_bytes).unwrap();
-    msg_handler.handle_focuschange(body)
+    msg_handler.handle_focuschange(&body)
 }
 
 fn flush_frame_handler(msg_handler: &OhUiMsgHandler, body_bytes: &[u8]) -> Result<()> {
@@ -679,13 +707,13 @@ fn flush_frame_handler(msg_handler: &OhUiMsgHandler, body_bytes: &[u8]) -> Resul
 
 fn mtt_screen_handler(msg_handler: &OhUiMsgHandler, body_bytes: &[u8]) -> Result<()> {
     let body = MultiTouchScreenEvent::from_bytes(body_bytes).unwrap();
-    msg_handler.handle_multitouch_screen_event(body)
+    msg_handler.handle_multitouch_screen_event(&body)
 }
 
 fn windowinfo_extension_handler(msg_handler: &OhUiMsgHandler, body_bytes: &[u8]) -> Result<()> {
     let body = WindowInfoExtensionEvent::from_bytes(body_bytes).unwrap();
     info!("{:?}", body);
-    msg_handler.handle_windowinfo_extension(body)
+    msg_handler.handle_windowinfo_extension(&body)
 }
 
 fn vm_view_change_handler(msg_handler: &OhUiMsgHandler, body_bytes: &[u8]) -> Result<()> {
@@ -694,12 +722,12 @@ fn vm_view_change_handler(msg_handler: &OhUiMsgHandler, body_bytes: &[u8]) -> Re
 
 fn tp_scroll_handler(msg_handler: &OhUiMsgHandler, body_bytes: &[u8]) -> Result<()> {
     let body = TouchPadScrollEvent::from_bytes(body_bytes).unwrap();
-    msg_handler.handle_touchpad_scroll(body)
+    msg_handler.handle_touchpad_scroll(&body)
 }
 
 fn tp_pinch_handler(msg_handler: &OhUiMsgHandler, body_bytes: &[u8]) -> Result<()> {
     let body = TouchPadPinchEvent::from_bytes(body_bytes).unwrap();
-    msg_handler.handle_touchpad_pinch(body)
+    msg_handler.handle_touchpad_pinch(&body)
 }
 
 fn tp_swipe_handler(msg_handler: &OhUiMsgHandler, body_bytes: &[u8]) -> Result<()> {
@@ -708,12 +736,12 @@ fn tp_swipe_handler(msg_handler: &OhUiMsgHandler, body_bytes: &[u8]) -> Result<(
     if body.finger_count != THREE_FINGERS as u32 {
         return Ok(());
     }
-    msg_handler.handle_touchpad_swipe(body)
+    msg_handler.handle_touchpad_swipe(&body)
 }
 
 fn expanded_screen_handler(msg_handler: &OhUiMsgHandler, body_bytes: &[u8]) -> Result<()> {
     let body = ExpandedScreenEvent::from_bytes(body_bytes).unwrap();
-    msg_handler.handle_expanded_screen(body);
+    msg_handler.handle_expanded_screen(&body);
     Ok(())
 }
 
@@ -767,17 +795,34 @@ impl MsgReader {
     }
 
     fn check_header(&mut self) -> Result<()> {
-        let expected_size = event_msg_data_len(self.header.event_type);
-        if expected_size != self.header.size as usize {
-            self.clear();
-            bail!(
-                "{:?} data len is wrong, we want {}, but receive {}",
-                self.header.event_type as EventType,
-                expected_size,
-                self.header.size as usize,
-            );
+        let size = self.header.size as usize;
+        if let Some(et) = self.header.try_event_type() {
+            if et == EventType::VmCtrlInfo {
+                if size > 4096 {
+                    self.clear();
+                    bail!("VmCtrlInfo payload too large: {}", size);
+                }
+                return Ok(());
+            }
+            let expected_size = event_msg_data_len(et);
+            if expected_size != size {
+                self.clear();
+                bail!(
+                    "{:?} data len is wrong, we want {}, but receive {}",
+                    et,
+                    expected_size,
+                    size,
+                );
+            }
+            Ok(())
+        } else {
+            if size > 4096 {
+                let raw_type = self.header.event_type;
+                self.clear();
+                bail!("Unknown event_type={} payload too large: {}", raw_type, size);
+            }
+            Ok(())
         }
-        Ok(())
     }
 
     fn recv_header(&mut self) -> Result<bool> {

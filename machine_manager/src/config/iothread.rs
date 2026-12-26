@@ -27,6 +27,10 @@ pub struct IothreadConfig {
     pub classtype: String,
     #[arg(long, value_parser = valid_id)]
     pub id: String,
+    #[arg(long)]
+    pub qos: Option<String>,
+    #[arg(long = "bundle-name")]
+    pub bundle_name: Option<String>,
 }
 
 impl VmConfig {

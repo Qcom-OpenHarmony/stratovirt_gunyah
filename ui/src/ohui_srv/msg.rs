@@ -57,11 +57,28 @@ pub enum EventType {
     TouchPadSwipe = 18,
     ExpandedScreen = 19,
     SnapshotState = 20,
+    HostWindowInfo = 21,
     #[default]
     Max,
 }
 
 impl ByteCode for EventType {}
+
+#[repr(C, packed)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct GuestScreenInfoEvent {
+    pub id: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl ByteCode for GuestScreenInfoEvent {}
+
+impl GuestScreenInfoEvent {
+    pub fn new(id: u32, width: u32, height: u32) -> Self {
+        GuestScreenInfoEvent { id, width, height }
+    }
+}
 
 #[repr(C, packed)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -346,7 +363,7 @@ impl VmViewChangeEvent {
 pub struct EventMsgHdr {
     pub magic: u32,
     pub size: u32,
-    pub event_type: EventType,
+    pub event_type: u32,
 }
 
 impl ByteCode for EventMsgHdr {}
@@ -356,7 +373,35 @@ impl EventMsgHdr {
         EventMsgHdr {
             magic: 0,
             size: event_msg_data_len(event_type) as u32,
-            event_type,
+            event_type: event_type as u32,
+        }
+    }
+
+    pub fn try_event_type(&self) -> Option<EventType> {
+        match self.event_type {
+            0 => Some(EventType::WindowInfo),
+            1 => Some(EventType::MouseButton),
+            2 => Some(EventType::MouseMotion),
+            3 => Some(EventType::Keyboard),
+            4 => Some(EventType::Scroll),
+            5 => Some(EventType::Ledstate),
+            6 => Some(EventType::FrameBufferDirty),
+            7 => Some(EventType::Greet),
+            8 => Some(EventType::CursorDefine),
+            9 => Some(EventType::Focus),
+            10 => Some(EventType::VmCtrlInfo),
+            11 => Some(EventType::FlushFrame),
+            12 => Some(EventType::MultitouchScreen),
+            13 => Some(EventType::InputDeviceChange),
+            14 => Some(EventType::WindowInfoExtension),
+            15 => Some(EventType::VmViewChange),
+            16 => Some(EventType::TouchPadScroll),
+            17 => Some(EventType::TouchPadPinch),
+            18 => Some(EventType::TouchPadSwipe),
+            19 => Some(EventType::ExpandedScreen),
+            20 => Some(EventType::SnapshotState),
+            21 => Some(EventType::HostWindowInfo),
+            _ => None,
         }
     }
 }
@@ -364,8 +409,8 @@ impl EventMsgHdr {
 pub fn event_msg_data_len(event_type: EventType) -> usize {
     static EVENT_LEN: LazyLock<Vec<usize>> = LazyLock::new(|| {
         vec![
-            // WindowInfo
-            size_of::<WindowInfoEvent>(),
+            // WindowInfo (OHOS 7.0 hwf_service GuestScreenInfoEvent: id, width, height = 12B)
+            size_of::<GuestScreenInfoEvent>(),
             // MouseButton
             size_of::<MouseButtonEvent>(),
             // MouseMotion
@@ -406,6 +451,8 @@ pub fn event_msg_data_len(event_type: EventType) -> usize {
             size_of::<ExpandedScreenEvent>(),
             // DisplaySizeChange
             size_of::<SnapshotState>(),
+            // HostWindowInfo (OHOS 7.0 hwf_service: idx, width, height)
+            size_of::<GuestScreenInfoEvent>(),
         ]
     });
 

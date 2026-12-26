@@ -62,6 +62,8 @@ pub struct FsConfig {
     pub addr: Option<(u8, u8)>,
     #[arg(long, value_parser = parse_bool)]
     pub multifunction: Option<bool>,
+    #[arg(long)]
+    pub viofsd: Option<String>,
 }
 
 fn valid_tag(tag: &str) -> Result<String> {

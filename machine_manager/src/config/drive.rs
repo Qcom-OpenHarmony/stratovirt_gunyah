@@ -154,6 +154,8 @@ pub struct DriveConfig {
     pub l2_cache_size: Option<u64>,
     #[arg(long, value_parser = valid_refcount_cache_size)]
     pub refcount_cache_size: Option<u64>,
+    #[arg(long, value_parser = parse_bool, action = ArgAction::Append)]
+    pub endsync: Option<bool>,
 }
 
 impl DriveConfig {

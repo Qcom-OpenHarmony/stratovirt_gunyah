@@ -22,6 +22,8 @@ use crate::byte_code::ByteCode;
 
 /// Key/Btn event.
 pub const EV_KEY: u8 = 0x01;
+/// Relative axis event (mouse wheel / relative motion).
+pub const EV_REL: u8 = 0x02;
 /// ABS Event.
 pub const EV_ABS: u8 = 0x03;
 /// MSC Event.
@@ -53,7 +55,14 @@ pub const ABS_MT_PRESSURE: u8 = 0x3A;
 /// Max ABS_* event type.
 pub const ABS_MAX: u8 = 0x3F;
 
+pub const REL_HWHEEL: u8 = 0x06;
+pub const REL_WHEEL: u8 = 0x08;
+
 pub const BTN_LEFT: u16 = 0x110;
+pub const BTN_RIGHT: u16 = 0x111;
+pub const BTN_MIDDLE: u16 = 0x112;
+pub const BTN_SIDE: u16 = 0x113;
+pub const BTN_EXTRA: u16 = 0x114;
 pub const BTN_TOUCH: u16 = 0x14A;
 pub const BTN_TOOL_FINGER: u16 = 0x145;
 pub const BTN_TOOL_DOUBLETAP: u16 = 0x14D;

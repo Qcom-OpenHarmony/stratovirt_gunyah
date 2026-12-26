@@ -718,6 +718,9 @@ impl VirtioPciDevice {
                 }
                 let gfeatures_sel = locked_device.gfeatures_sel();
                 if gfeatures_sel >= MAX_FEATURES_SELECT_NUM {
+                    if value == 0 {
+                        return Ok(());
+                    }
                     return Err(anyhow!(PciError::FeaturesSelect(gfeatures_sel)));
                 }
                 locked_device.set_driver_features(gfeatures_sel, value);

@@ -221,15 +221,19 @@ impl GICDevice for GICv3 {
         fdt.set_property_u32("phandle", device_tree::GIC_PHANDLE)?;
         fdt.set_property_u32("#address-cells", 0x2)?;
         fdt.set_property_u32("#size-cells", 0x2)?;
-        fdt.set_property_u32("#redistributor-regions", redist_count)?;
+        if self.its_dev.is_some() {
+            fdt.set_property_u32("#redistributor-regions", redist_count)?;
+        }
         fdt.set_property_array_u64("reg", &gic_reg)?;
 
-        let gic_intr = [
-            device_tree::GIC_FDT_IRQ_TYPE_PPI,
-            0x9,
-            device_tree::IRQ_TYPE_LEVEL_HIGH,
-        ];
-        fdt.set_property_array_u32("interrupts", &gic_intr)?;
+        if self.its_dev.is_some() {
+            let gic_intr = [
+                device_tree::GIC_FDT_IRQ_TYPE_PPI,
+                0x9,
+                device_tree::IRQ_TYPE_LEVEL_HIGH,
+            ];
+            fdt.set_property_array_u32("interrupts", &gic_intr)?;
+        }
 
         if let Some(its) = &self.its_dev {
             fdt.set_property("ranges", &Vec::new())?;

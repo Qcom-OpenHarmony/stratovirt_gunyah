@@ -122,7 +122,16 @@ pub const VIRTIO_F_RING_EVENT_IDX: u32 = 29;
 pub const VIRTIO_F_VERSION_1: u32 = 32;
 /// This feature indicates that the device can be used on a platform
 /// where device access to data in memory is limited and/or translated.
+/// Feature bit for virtio-iommu / restricted-dma-pool (SWIOTLB).
 pub const VIRTIO_F_ACCESS_PLATFORM: u32 = 33;
+
+/// Global switch set by the Gunyah hypervisor backend so all VirtIO devices advertise
+/// `VIRTIO_F_ACCESS_PLATFORM` and guest drivers route rings & buffers through SWIOTLB.
+static FORCE_ACCESS_PLATFORM: AtomicBool = AtomicBool::new(false);
+
+pub fn set_force_access_platform(enable: bool) {
+    FORCE_ACCESS_PLATFORM.store(enable, Ordering::SeqCst);
+}
 /// This feature indicates support for the packed virtqueue layout.
 pub const VIRTIO_F_RING_PACKED: u32 = 34;
 
@@ -583,7 +592,11 @@ pub trait VirtioDevice: Send + AsAny {
 
     /// Get device features from host.
     fn device_features(&self, features_select: u32) -> u32 {
-        read_u32(self.virtio_base().device_features, features_select)
+        let mut features = self.virtio_base().device_features;
+        if FORCE_ACCESS_PLATFORM.load(Ordering::Relaxed) {
+            features |= 1_u64 << VIRTIO_F_ACCESS_PLATFORM;
+        }
+        read_u32(features, features_select)
     }
 
     /// Set driver features by guest.

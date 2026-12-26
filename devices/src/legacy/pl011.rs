@@ -254,6 +254,11 @@ impl Device for PL011 {
             .with_context(|| "Failed to realize chardev")?;
         let parent_bus = self.parent_bus().unwrap().upgrade().unwrap();
         MUT_SYS_BUS!(parent_bus, locked_bus, sysbus);
+        let snapshot_id = if self.base.res.region_base == 0x0900_0000 {
+            PL011_SNAPSHOT_ID.to_string()
+        } else {
+            format!("{}_{:x}", PL011_SNAPSHOT_ID, self.base.res.region_base)
+        };
         let dev = Arc::new(Mutex::new(self));
         sysbus
             .attach_device(&dev)
@@ -262,7 +267,7 @@ impl Device for PL011 {
         MigrationManager::register_device_instance(
             PL011State::descriptor(),
             dev.clone(),
-            PL011_SNAPSHOT_ID,
+            &snapshot_id,
         );
 
         Self::register_tx_ready_handler(dev.clone());

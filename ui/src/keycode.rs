@@ -14,7 +14,7 @@ use crate::input::{MEDIA_NEXT, MEDIA_PLAY_PAUSE, MEDIA_PREVIOUS, MEDIA_STOP};
 use std::collections::HashMap;
 
 pub enum DpyMod {
-    #[cfg(all(target_env = "ohos", feature = "ohui_srv"))]
+    #[cfg(feature = "ohui_srv")]
     Ohui,
     #[cfg(feature = "gtk")]
     Gtk,
@@ -391,7 +391,7 @@ impl KeyCode {
     pub fn keysym_to_qkeycode(mode: DpyMod) -> HashMap<u16, u16> {
         let mut keysym2qkeycode: HashMap<u16, u16> = HashMap::new();
         let keycodes = match mode {
-            #[cfg(all(target_env = "ohos", feature = "ohui_srv"))]
+            #[cfg(feature = "ohui_srv")]
             DpyMod::Ohui => KEY_CODE_OH.as_ref(),
             #[cfg(any(feature = "gtk", feature = "vnc"))]
             _ => KEY_CODE_ASCLL.as_ref(),
@@ -405,7 +405,7 @@ impl KeyCode {
     }
 }
 
-#[cfg(all(target_env = "ohos", feature = "ohui_srv"))]
+#[cfg(feature = "ohui_srv")]
 const KEY_CODE_OH: [(KeyCode, u16); 109] = [
     (KeyCode::MediaPlayPause, 0x000A),
     (KeyCode::MediaStop, 0x000B),
