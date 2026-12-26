@@ -214,8 +214,25 @@ impl CompileFDTHelper for MachineBase {
         fdt.set_property_u32("#address-cells", if is_gunyah { 0x01 } else { 0x02 })?;
         fdt.set_property_u32("#size-cells", 0x0)?;
 
-        // Generate CPU topology (omit cpu-map on Gunyah so RM FDT parser sees clean cpu@N children)
-        if !is_gunyah {
+        // Generate CPU topology:
+        // On Gunyah, emit a single-level cluster0/coreN { cpu = <phandle>; } cpu-map matching
+        // edk2-gunyah's CpuMapParser so ACPI PPTT exposes 1 Physical Package (1 Socket) instead
+        // of N flat sockets (which hits Windows 11 Home's 1-socket license cap).
+        if is_gunyah {
+            let cpu_map_node_dep = fdt.begin_node("cpu-map")?;
+            let cluster_node_dep = fdt.begin_node("cluster0")?;
+            for cpu_index in 0..self.cpu_topo.nrcpus {
+                let core_name = format!("core{}", cpu_index);
+                let core_node_dep = fdt.begin_node(&core_name)?;
+                fdt.set_property_u32(
+                    "cpu",
+                    u32::from(cpu_index) + device_tree::CPU_PHANDLE_START,
+                )?;
+                fdt.end_node(core_node_dep)?;
+            }
+            fdt.end_node(cluster_node_dep)?;
+            fdt.end_node(cpu_map_node_dep)?;
+        } else {
             let cpu_map_node_dep = fdt.begin_node("cpu-map")?;
             for socket in 0..self.cpu_topo.sockets {
                 let sock_name = format!("cluster{}", socket);

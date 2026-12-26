@@ -871,8 +871,9 @@ impl SmbiosTable {
         table4.header.core_count2 = u16::from(mach_cfg.nr_cores).to_le_bytes();
         table4.header.core_enabled2 = u16::from(mach_cfg.nr_cores).to_le_bytes();
 
-        table4.header.thread_count = mach_cfg.nr_threads;
-        table4.header.thread_count2 = u16::from(mach_cfg.nr_threads).to_le_bytes();
+        let total_threads = u16::from(mach_cfg.nr_cores).saturating_mul(u16::from(mach_cfg.nr_threads));
+        table4.header.thread_count = total_threads.min(0xff) as u8;
+        table4.header.thread_count2 = total_threads.to_le_bytes();
         table4.finish();
 
         self.entries.append(&mut table4.header.as_bytes().to_vec());

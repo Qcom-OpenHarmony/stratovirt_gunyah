@@ -774,12 +774,9 @@ impl MachineOps for StdMachine {
                 log::info!("Gunyah: switching main LEND RAM from mem-share to private 2 MiB THP anon mapping");
                 vm_config.machine_config.mem_config.mem_share = false;
             }
-            // On <= 12 GiB hosts without a reserved 2 MiB hugepage pool, demand-faulted
-            // 4 KiB LEND pages consume Gunyah EL2's fixed per-VM stage-2 page-table pool
-            // (~1.8 GiB ceiling). Capping total guest RAM to 1792 MiB (1648 MiB LEND +
-            // 144 MiB SHARE) guarantees the entire VM fits within EL2's stage-2 pool even
-            // when host memory is fragmented after long uptime.
-            const GUNYAH_LOW_HOST_CAP: u64 = 1792 * 1024 * 1024;
+            // On <= 12 GiB hosts with 2 MiB THP enabled, cap guest RAM at 4096 MiB so the
+            // VM gets ~3.85 GiB usable Windows RAM while leaving headroom for HarmonyOS.
+            const GUNYAH_LOW_HOST_CAP: u64 = 4096 * 1024 * 1024;
             const HOST_RAM_THRESHOLD_KB: u64 = 14 * 1024 * 1024;
             let host_mem_kb = std::fs::read_to_string("/proc/meminfo")
                 .ok()
