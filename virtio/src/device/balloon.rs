@@ -185,6 +185,11 @@ fn iov_to_buf<T: ByteCode>(
 ///
 /// The caller must check the addr and len params are legal.
 unsafe fn memory_advise(addr: *mut libc::c_void, len: libc::size_t, advice: libc::c_int) {
+    // Gunyah pVM main RAM is LENT to EL2; host madvise(DONTNEED/REMOVE) on lent
+    // pages is invalid and can fault or corrupt stage-2 mappings.
+    if crate::is_force_access_platform() {
+        return;
+    }
     if libc::madvise(addr, len, advice) != 0 {
         let evt_type = match advice {
             libc::MADV_DONTNEED => "DONTNEED".to_string(),
@@ -1148,7 +1153,7 @@ impl Balloon {
     /// * `bln_cfg` - Balloon configuration.
     pub fn new(bln_cfg: BalloonConfig, mem_space: Arc<AddressSpace>) -> Balloon {
         let mut queue_num = QUEUE_NUM_BALLOON;
-        if bln_cfg.free_page_reporting {
+        if bln_cfg.free_page_reporting && !crate::is_force_access_platform() {
             queue_num += 1;
         }
         if bln_cfg.auto_balloon {
@@ -1245,7 +1250,7 @@ impl VirtioDevice for Balloon {
         if self.bln_cfg.deflate_on_oom {
             self.base.device_features |= 1u64 << VIRTIO_BALLOON_F_DEFLATE_ON_OOM;
         }
-        if self.bln_cfg.free_page_reporting {
+        if self.bln_cfg.free_page_reporting && !crate::is_force_access_platform() {
             self.base.device_features |= 1u64 << VIRTIO_BALLOON_F_REPORTING;
         }
         if self.bln_cfg.auto_balloon {
@@ -1306,6 +1311,16 @@ impl VirtioDevice for Balloon {
         interrupt_cb: Arc<VirtioInterrupt>,
         queue_evts: Vec<Arc<EventFd>>,
     ) -> Result<()> {
+        if crate::is_force_access_platform()
+            && !virtio_has_feature(self.base.driver_features, crate::VIRTIO_F_ACCESS_PLATFORM)
+        {
+            warn!(
+                "Gunyah: virtio-balloon guest cleared VIRTIO_F_ACCESS_PLATFORM (driver_features=0x{:x}); keeping balloon idle to avoid SIGBUS on private LEND vrings",
+                self.base.driver_features
+            );
+            self.interrupt_cb = Some(interrupt_cb);
+            return Ok(());
+        }
         let queues = &self.base.queues;
         if queues.len() != self.queue_num() {
             return Err(anyhow!(VirtioError::IncorrectQueueNum(

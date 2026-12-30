@@ -113,6 +113,47 @@ extern "C" fn receive_signal_sys(num: c_int, info: *mut siginfo_t, _: *mut c_voi
     }
 }
 
+extern "C" fn receive_signal_bus(num: c_int, info: *mut siginfo_t, ctx: *mut c_void) {
+    let mut name = [0u8; 16];
+    // SAFETY: prctl PR_GET_NAME writes up to 16 NUL-terminated bytes into `name`.
+    unsafe {
+        libc::prctl(libc::PR_GET_NAME, name.as_mut_ptr(), 0, 0, 0);
+    }
+    let comm = std::str::from_utf8(&name)
+        .unwrap_or("?")
+        .trim_end_matches('\0');
+    let si_code = unsafe { info.as_ref().map(|s| s.si_code).unwrap_or(-1) };
+    let si_addr = unsafe { info.as_ref().map(|s| s.si_addr() as u64).unwrap_or(0) };
+    #[cfg(target_arch = "aarch64")]
+    let (pc, lr, sp) = unsafe {
+        if let Some(uc) = (ctx as *const libc::ucontext_t).as_ref() {
+            (uc.uc_mcontext.pc, uc.uc_mcontext.regs[30], uc.uc_mcontext.sp)
+        } else {
+            (0, 0, 0)
+        }
+    };
+    #[cfg(not(target_arch = "aarch64"))]
+    let (pc, lr, sp) = (0u64, 0u64, 0u64);
+    let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+    log::error!(
+        "FATAL SIGBUS(sig={}) tid={} comm={} si_code={} si_addr=0x{:x} pc=0x{:x} lr=0x{:x} sp=0x{:x}",
+        num,
+        tid,
+        comm,
+        si_code,
+        si_addr,
+        pc,
+        lr,
+        sp
+    );
+    let _ = write!(
+        &mut std::io::stderr(),
+        "FATAL SIGBUS tid={} comm={} si_code={} si_addr=0x{:x} pc=0x{:x} lr=0x{:x}\r\n",
+        tid, comm, si_code, si_addr, pc, lr
+    );
+    exit_with_code(128 + num);
+}
+
 /// Register kill signal handler. Signals supported now are SIGTERM and SIGSYS.
 pub fn register_kill_signal() {
     register_signal_handler(libc::SIGTERM, receive_signal_kill)
@@ -123,4 +164,6 @@ pub fn register_kill_signal() {
         .expect("Register signal handler for SIGINT failed!");
     register_signal_handler(libc::SIGHUP, receive_signal_kill)
         .expect("Register signal handler for SIGHUP failed!");
+    register_signal_handler(libc::SIGBUS, receive_signal_bus)
+        .expect("Register signal handler for SIGBUS failed!");
 }

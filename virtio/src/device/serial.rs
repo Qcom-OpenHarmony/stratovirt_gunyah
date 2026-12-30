@@ -753,7 +753,7 @@ impl SerialPortHandler {
             }
             // Discard requests when there is no port using this queue. Popping elements without
             // processing means discarding the request.
-            let swiotlb_base = self.mem_space.memory_end_address().0.saturating_sub(0x0a00_0000);
+            let swiotlb_base = self.mem_space.memory_end_address().0.saturating_sub(0x0b00_0000);
             let bad_gpa = elem
                 .out_iovec
                 .iter()
@@ -905,7 +905,7 @@ impl SerialPortHandler {
                 break;
             }
 
-            let swiotlb_base = self.mem_space.memory_end_address().0.saturating_sub(0x0a00_0000);
+            let swiotlb_base = self.mem_space.memory_end_address().0.saturating_sub(0x0b00_0000);
             let bad_rx_gpa = elem
                 .in_iovec
                 .iter()

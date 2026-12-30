@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{anyhow, bail, Context, Result};
 use byteorder::{ByteOrder, LittleEndian};
 use clap::{ArgAction, Parser};
-use log::error;
+use log::{error, info};
 use vmm_sys_util::eventfd::EventFd;
 use vmm_sys_util::ioctl::ioctl_with_ref;
 
@@ -50,7 +50,7 @@ const MIN_GUEST_CID: u64 = 3;
 #[derive(Parser, Debug, Clone, Default)]
 #[command(no_binary_name(true))]
 pub struct VsockConfig {
-    #[arg(long, value_parser = ["vhost-vsock-pci", "vhost-vsock-device"])]
+    #[arg(long, value_parser = ["vhost-vsock-pci", "vhost-vsock-device", "ohos-vhost-vsock-device"])]
     pub classtype: String,
     #[arg(long, value_parser = valid_id)]
     pub id: String,
@@ -278,13 +278,23 @@ impl VirtioDevice for Vsock {
         self.event_queue = Some(queues[2].clone());
         self.interrupt_cb = Some(interrupt_cb.clone());
 
-        // Preliminary setup for vhost net.
+        // Preliminary setup for vhost vsock.
+        // Strip VIRTIO_F_ACCESS_PLATFORM before passing to kernel vhost-vsock:
+        // on Gunyah pVM, the guest frontend negotiates ACCESS_PLATFORM so all
+        // vrings and buffers live in the shared SWIOTLB region, while kernel
+        // vhost-vsock translates GPAs directly via VHOST_SET_MEM_TABLE without
+        // a vhost-iotlb backend.
         let backend = match &self.backend {
             None => return Err(anyhow!("Failed to get backend for vsock")),
             Some(backend_) => backend_,
         };
+        let vhost_features = self.base.driver_features & !(1_u64 << VIRTIO_F_ACCESS_PLATFORM);
+        info!(
+            "vhost-vsock activate: cid={} driver_features=0x{:x} vhost_features=0x{:x}",
+            cid, self.base.driver_features, vhost_features
+        );
         backend
-            .set_features(self.base.driver_features)
+            .set_features(vhost_features)
             .with_context(|| "Failed to set features for vsock")?;
         backend
             .set_mem_table()

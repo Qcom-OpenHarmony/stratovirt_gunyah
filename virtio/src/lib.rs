@@ -132,6 +132,10 @@ static FORCE_ACCESS_PLATFORM: AtomicBool = AtomicBool::new(false);
 pub fn set_force_access_platform(enable: bool) {
     FORCE_ACCESS_PLATFORM.store(enable, Ordering::SeqCst);
 }
+
+pub fn is_force_access_platform() -> bool {
+    FORCE_ACCESS_PLATFORM.load(Ordering::Relaxed)
+}
 /// This feature indicates support for the packed virtqueue layout.
 pub const VIRTIO_F_RING_PACKED: u32 = 34;
 

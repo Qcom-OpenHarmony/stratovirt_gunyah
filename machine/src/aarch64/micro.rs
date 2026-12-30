@@ -185,6 +185,42 @@ impl MachineOps for LightMachine {
         let locked_hypervisor = locked_vm.base.hypervisor.lock().unwrap();
         locked_hypervisor.init_machine(&locked_vm.base.sys_mem)?;
         drop(locked_hypervisor);
+        if locked_vm.base.is_gunyah() {
+            // Gunyah LEND RAM is private to the VM (removed from host stage-2);
+            // using MAP_PRIVATE|MAP_ANONYMOUS enables 2 MiB THP + Linux 6.12 mTHP
+            // so gunyah_vm_provide_folio lends large contiguous folios without
+            // exhausting EL2's stage-2 pool.
+            if vm_config.machine_config.mem_config.mem_share {
+                log::info!("Gunyah microvm: switching main LEND RAM from mem-share to private 2 MiB THP/mTHP anon mapping");
+                vm_config.machine_config.mem_config.mem_share = false;
+            }
+            const GUNYAH_LOW_HOST_CAP: u64 = 3584 * 1024 * 1024;
+            const HOST_RAM_THRESHOLD_KB: u64 = 14 * 1024 * 1024;
+            let host_mem_kb = std::fs::read_to_string("/proc/meminfo")
+                .ok()
+                .and_then(|s| {
+                    s.lines()
+                        .find(|l| l.starts_with("MemTotal:"))
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .and_then(|v| v.parse::<u64>().ok())
+                })
+                .unwrap_or(u64::MAX);
+            if host_mem_kb < HOST_RAM_THRESHOLD_KB
+                && vm_config.machine_config.mem_config.mem_size > GUNYAH_LOW_HOST_CAP
+            {
+                log::info!(
+                    "Gunyah microvm: capping guest RAM from {} MiB to {} MiB on {} MiB host (mTHP EL2 ceiling)",
+                    vm_config.machine_config.mem_config.mem_size >> 20,
+                    GUNYAH_LOW_HOST_CAP >> 20,
+                    host_mem_kb >> 10
+                );
+                vm_config.machine_config.mem_config.mem_size = GUNYAH_LOW_HOST_CAP;
+                vm_config.machine_config.mem_config.max_size = GUNYAH_LOW_HOST_CAP;
+                vm_config.machine_config.mem_config.current_size = GUNYAH_LOW_HOST_CAP;
+            }
+            locked_vm.base.vm_config.lock().unwrap().machine_config.mem_config =
+                vm_config.machine_config.mem_config.clone();
+        }
         locked_vm.init_memory(
             &vm_config.machine_config.mem_config,
             &locked_vm.base.sys_mem,

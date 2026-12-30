@@ -153,6 +153,10 @@ impl VhostMemInfo {
     }
 
     fn check_vhost_mem_range(fr: &FlatRange) -> bool {
+        if crate::is_force_access_platform() {
+            return fr.owner.region_type() == RegionType::Ram
+                && fr.owner.name == "gunyah_swiotlb";
+        }
         fr.owner.region_type() == RegionType::Ram
     }
 

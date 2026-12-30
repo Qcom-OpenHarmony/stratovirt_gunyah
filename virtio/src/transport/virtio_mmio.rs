@@ -326,6 +326,16 @@ impl VirtioMmioDevice {
             QUEUE_READY_REG => locked_device
                 .queue_config_mut(true)
                 .map(|config| config.ready = value == 1)?,
+            x if x == u64::from(NOTIFY_REG_OFFSET) => {
+                if let Some(evt) = self.host_notify_info.events.get(value as usize) {
+                    if let Err(e) = evt.write(1) {
+                        error!(
+                            "Failed to write queue notify eventfd for queue {}, device: {}, {:?}",
+                            value, self.base.base.id, e
+                        );
+                    }
+                }
+            }
             INTERRUPT_ACK_REG => {
                 if locked_device.check_device_status(CONFIG_STATUS_DRIVER_OK, 0) {
                     let isr = &locked_device.virtio_base_mut().interrupt_status;

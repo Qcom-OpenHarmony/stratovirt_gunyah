@@ -1409,7 +1409,7 @@ pub trait MachineOps: MachineLifecycle {
         let sys_mem = self.get_sys_mem().clone();
         let vsock = Arc::new(Mutex::new(VhostKern::Vsock::new(&device_cfg, &sys_mem)));
         match device_cfg.classtype.as_str() {
-            "vhost-vsock-device" => {
+            "vhost-vsock-device" | "ohos-vhost-vsock-device" => {
                 check_arg_nonexist!(
                     ("bus", device_cfg.bus),
                     ("addr", device_cfg.addr),
@@ -3367,7 +3367,6 @@ pub trait MachineOps: MachineLifecycle {
                 "svga-pci"
                     | "logdevice"
                     | "ohos-vhost-vsock-pci"
-                    | "ohos-vhost-vsock-device"
                     | "ivshmem-scream"
                     | "virtio-sound-pci"
                     | "virtio-sound-device"
@@ -3418,7 +3417,11 @@ pub trait MachineOps: MachineLifecycle {
                 #[cfg(feature = "vhostuser_input")]
                 ("vhost-user-input-device", add_vhost_user_input_device, vm_config, cfg_args),
                 #[cfg(feature = "vhost_vsock")]
-                ("vhost-vsock-pci" | "vhost-vsock-device", add_virtio_vsock, cfg_args),
+                (
+                    "vhost-vsock-pci" | "vhost-vsock-device" | "ohos-vhost-vsock-device",
+                    add_virtio_vsock,
+                    cfg_args
+                ),
                 #[cfg(feature = "virtio_rng")]
                 ("virtio-rng-device" | "virtio-rng-pci", add_virtio_rng, vm_config, cfg_args),
                 #[cfg(feature = "virtio_pmem")]
@@ -3448,7 +3451,6 @@ pub trait MachineOps: MachineLifecycle {
                     "svga-pci"
                     | "logdevice"
                     | "ohos-vhost-vsock-pci"
-                    | "ohos-vhost-vsock-device"
                     | "ivshmem-scream"
                     | "virtio-sound-pci"
                     | "virtio-sound-device",
